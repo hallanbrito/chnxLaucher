@@ -1,0 +1,40 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  testes-nucleo:
+    name: Testes do nucleo (PC)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar zlib
+        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev
+      - name: Rodar testes
+        run: python3 tests/run_tests.py
+
+  build-nro:
+    name: Compilar .nro (devkitPro)
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar
+        run: make -j$(nproc)
+      - name: Empacotar para o cartao SD
+        run: |
+          mkdir -p dist/switch/chnxLaucher/downloads
+          cp chnxLaucher.nro dist/switch/
+          cp samples/chnx-test-pack.mcpack dist/switch/chnxLaucher/downloads/
+          echo "https://raw.githubusercontent.com/hallanbrito/chnxLaucher/main/catalog.json" > dist/switch/chnxLaucher/catalog_url.txt
+          cd dist && zip -r ../chnxLaucher-sd.zip switch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chnxLaucher-nro
+          path: |
+            chnxLaucher.nro
+            chnxLaucher-sd.zip

@@ -1,0 +1,15 @@
+{
+    "addons": [
+        {
+            "author": "Hallan",
+            "description": "Pacote de recursos de teste. Se aparecer nos Pacotes de Recursos do mundo, a instalacao funcionou.",
+            "file_name": "chnx-test-pack.mcpack",
+            "id": "chnx-test-pack",
+            "minecraft_version": "1.21+",
+            "name": "chnxLaucher Test Pack",
+            "sha256": "9a2d7e804954528f8a74872ee1837d3ba42fe0ef3d8ffce7ddd19dea1d5432e1",
+            "url": "https://raw.githubusercontent.com/hallanbrito/chnxLaucher/main/samples/chnx-test-pack.mcpack",
+            "version": "0.1.0"
+        }
+    ]
+}
