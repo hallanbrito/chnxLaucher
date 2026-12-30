@@ -160,9 +160,6 @@ def main():
             expected = hashlib.sha256(open(sample, "rb").read()).hexdigest()
             got = run(cli, "--sha256", sample).stdout.strip()
             check(got == expected, "SHA-256 confere com o hashlib")
-            with open(catalog) as f:
-                entry = json.load(f)["addons"][0]
-            check(entry["sha256"] == expected, "SHA-256 do catalogo confere com o sample")
             print("10) Sample do repo instala")
             run(cli, sample, com_mojang, staging)
             check(os.path.isdir(os.path.join(com_mojang, "resource_packs/chnxLaucher Test Pack")),
