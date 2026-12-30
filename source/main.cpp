@@ -1,19 +1,27 @@
-// chnxLaucher - MVP homebrew para baixar e instalar add-ons do
+// chnxLaucher - homebrew para baixar e instalar add-ons do
 // Minecraft Bedrock no Nintendo Switch com Atmosphère.
 //
-// Fluxo: catalogo JSON (online) ou arquivos locais no SD ->
+// Fluxo: catálogo JSON (online) ou arquivos locais no SD ->
 // download para sdmc:/switch/chnxLaucher/downloads/ ->
-// backup dos packs atuais -> instalacao dentro do save do Minecraft
-// (games/com.mojang) -> commit do save. Depois e so ativar o pack
-// nas configuracoes do mundo dentro do jogo.
+// backup dos packs atuais -> instalação dentro do save do Minecraft
+// (games/com.mojang) -> commit do save. Depois é só ativar o pack
+// nas configurações do mundo dentro do jogo.
+//
+// Interface gráfica em tela cheia (1280x720) com SDL2 + SDL2_ttf,
+// usando a fonte compartilhada do sistema (serviço pl do libnx).
 
 #include <switch.h>
 #include <curl/curl.h>
+#include <SDL2/SDL.h>
+#include <SDL2/SDL_ttf.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "fsutil.hpp"
@@ -23,12 +31,14 @@
 namespace {
 
 constexpr u64 kMinecraftTitleId = 0x0100D71004694000ULL;
+const char* kAppVersion = "0.3.0";
 const char* kAppDir = "sdmc:/switch/chnxLaucher";
 const char* kDownloadsDir = "sdmc:/switch/chnxLaucher/downloads";
 const char* kStagingDir = "sdmc:/switch/chnxLaucher/staging";
 const char* kBackupsDir = "sdmc:/switch/chnxLaucher/backups";
 const char* kCatalogCache = "sdmc:/switch/chnxLaucher/catalog.json";
 const char* kCatalogUrlFile = "sdmc:/switch/chnxLaucher/catalog_url.txt";
+const char* kInstalledRegistry = "sdmc:/switch/chnxLaucher/installed.txt";
 const char* kDefaultCatalogUrl =
     "https://raw.githubusercontent.com/hallanbrito/chnxLaucher/main/catalog.json";
 const char* kComMojang = "save:/games/com.mojang";
@@ -57,43 +67,302 @@ struct App {
     std::vector<CatalogEntry> catalog;
     std::vector<std::string> localFiles;
     std::vector<InstalledItem> installed;
+    std::vector<std::string> recordedInstalledIds;
     int selection = 0;
 
     Pending pending = Pending::None;
     std::string status = "Pronto.";
-    std::vector<std::string> logLines;
+
+    // Progress screen state (download / install / remove).
+    bool progressActive = false;
+    std::string progressTitle;
+    std::vector<std::string> progressLog;
+    int downloadPercent = -1;      // -1: unknown total / not downloading
+    uint64_t downloadNow = 0;
+    uint64_t downloadTotal = 0;
 };
 
 App g;
 
-std::string truncateLine(const std::string& s, size_t maxLen = 78) {
-    // Keep the text console happy: printable ASCII only.
+void setStatus(const std::string& s) { g.status = s; }
+
+// ------------------------------------------------------------------ graphics
+
+constexpr int kScreenW = 1280;
+constexpr int kScreenH = 720;
+constexpr int kListVisible = 15;
+
+struct Color { Uint8 r, g, b, a; };
+constexpr Color kBg{16, 20, 18, 255};
+constexpr Color kPanel{28, 34, 31, 255};
+constexpr Color kPanelAlt{34, 42, 38, 255};
+constexpr Color kBorder{52, 66, 58, 255};
+constexpr Color kGreen{92, 184, 64, 255};       // Minecraft grass green
+constexpr Color kGreenDark{46, 96, 34, 255};
+constexpr Color kGreenSoft{140, 220, 110, 255};
+constexpr Color kText{238, 242, 238, 255};
+constexpr Color kMuted{160, 172, 162, 255};
+constexpr Color kCyan{96, 200, 220, 255};
+constexpr Color kYellow{240, 200, 80, 255};
+constexpr Color kRed{240, 110, 100, 255};
+constexpr Color kWhite{255, 255, 255, 255};
+
+struct Gfx {
+    SDL_Window* window = nullptr;
+    SDL_Renderer* renderer = nullptr;
+    // Fonts by point size, all from the shared system font.
+    std::map<int, TTF_Font*> fonts;
+    PlFontData fontData{};
+    bool plReady = false;
+    // Rendered-text cache: key = size|rgba|text
+    std::map<std::string, SDL_Texture*> textCache;
+    std::map<std::string, std::pair<int, int>> textSize;
+};
+
+Gfx gfx;
+
+TTF_Font* fontAt(int size) {
+    auto it = gfx.fonts.find(size);
+    if (it != gfx.fonts.end()) return it->second;
+    SDL_RWops* rw = SDL_RWFromConstMem(gfx.fontData.address,
+                                       static_cast<int>(gfx.fontData.size));
+    if (!rw) return nullptr;
+    TTF_Font* font = TTF_OpenFontRW(rw, 1, size);
+    if (font) gfx.fonts[size] = font;
+    return font;
+}
+
+// Strip Minecraft color codes (section sign + code) and replace invalid
+// UTF-8 bytes so SDL2_ttf never chokes on pack names/descriptions.
+std::string cleanUtf8(const std::string& s) {
     std::string out;
-    for (unsigned char c : s) {
-        if (c >= 0x20 && c < 0x7F) out += static_cast<char>(c);
-        else if (c >= 0x80) out += '?';
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c == 0xC2 && i + 1 < s.size() &&
+            static_cast<unsigned char>(s[i + 1]) == 0xA7) {
+            i += 3; // section sign + code character
+            continue;
+        }
+        if (c < 0x80) {
+            if (c >= 0x20 || c == '\n') out += static_cast<char>(c);
+            i++;
+            continue;
+        }
+        int len = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+        bool ok = len > 0 && i + static_cast<size_t>(len) <= s.size();
+        for (int j = 1; ok && j < len; j++)
+            ok = (static_cast<unsigned char>(s[i + j]) & 0xC0) == 0x80;
+        if (ok) { out.append(s, i, static_cast<size_t>(len)); i += static_cast<size_t>(len); }
+        else { out += "?"; i++; }
     }
-    if (out.size() > maxLen) out = out.substr(0, maxLen - 3) + "...";
     return out;
 }
 
-void setStatus(const std::string& s) {
-    g.status = s;
-    g.logLines.push_back(s);
-    if (g.logLines.size() > 6) g.logLines.erase(g.logLines.begin());
+std::pair<int, int> measureText(const std::string& text, int size) {
+    TTF_Font* font = fontAt(size);
+    if (!font || text.empty()) return {0, size};
+    int w = 0, h = 0;
+    TTF_SizeUTF8(font, text.c_str(), &w, &h);
+    return {w, h};
+}
+
+// Truncate with ellipsis to fit maxWidth pixels.
+std::string fitText(const std::string& text, int size, int maxWidth) {
+    std::string clean = cleanUtf8(text);
+    if (measureText(clean, size).first <= maxWidth) return clean;
+    while (!clean.empty()) {
+        // Drop one UTF-8 codepoint.
+        size_t cut = clean.size() - 1;
+        while (cut > 0 && (static_cast<unsigned char>(clean[cut]) & 0xC0) == 0x80) cut--;
+        clean.erase(cut);
+        if (measureText(clean + "...", size).first <= maxWidth) return clean + "...";
+    }
+    return "...";
+}
+
+// Word-wrap to maxWidth pixels, at most maxLines lines.
+std::vector<std::string> wrapTextPx(const std::string& text, int size, int maxWidth,
+                                    size_t maxLines) {
+    std::vector<std::string> lines;
+    std::string clean = cleanUtf8(text);
+    std::string line;
+    size_t pos = 0;
+    auto flush = [&]() {
+        if (!line.empty()) { lines.push_back(line); line.clear(); }
+    };
+    while (pos < clean.size() && lines.size() < maxLines) {
+        size_t sp = clean.find_first_of(" \n", pos);
+        std::string word = clean.substr(pos, sp == std::string::npos ? sp : sp - pos);
+        bool newline = sp != std::string::npos && clean[sp] == '\n';
+        pos = sp == std::string::npos ? clean.size() : sp + 1;
+        if (word.empty()) { if (newline) flush(); continue; }
+        std::string candidate = line.empty() ? word : line + " " + word;
+        if (measureText(candidate, size).first <= maxWidth) {
+            line = candidate;
+        } else {
+            flush();
+            line = fitText(word, size, maxWidth);
+        }
+        if (newline) flush();
+    }
+    flush();
+    if (lines.empty()) lines.push_back("");
+    return lines;
+}
+
+void drawText(const std::string& text, int x, int y, int size, Color color) {
+    std::string clean = cleanUtf8(text);
+    if (clean.empty()) return;
+    char keyBuf[64];
+    std::snprintf(keyBuf, sizeof(keyBuf), "%d|%u,%u,%u,%u|", size, color.r, color.g,
+                  color.b, color.a);
+    std::string key = std::string(keyBuf) + clean;
+    auto it = gfx.textCache.find(key);
+    SDL_Texture* tex = nullptr;
+    std::pair<int, int> dims;
+    if (it != gfx.textCache.end()) {
+        tex = it->second;
+        dims = gfx.textSize[key];
+    } else {
+        TTF_Font* font = fontAt(size);
+        if (!font) return;
+        SDL_Color sdlColor{color.r, color.g, color.b, color.a};
+        SDL_Surface* surf = TTF_RenderUTF8_Blended(font, clean.c_str(), sdlColor);
+        if (!surf) return;
+        tex = SDL_CreateTextureFromSurface(gfx.renderer, surf);
+        dims = {surf->w, surf->h};
+        SDL_FreeSurface(surf);
+        if (!tex) return;
+        if (gfx.textCache.size() > 600) { // simple cache reset
+            for (auto& kv : gfx.textCache) SDL_DestroyTexture(kv.second);
+            gfx.textCache.clear();
+            gfx.textSize.clear();
+        }
+        gfx.textCache[key] = tex;
+        gfx.textSize[key] = dims;
+    }
+    SDL_Rect dst{x, y, dims.first, dims.second};
+    SDL_RenderCopy(gfx.renderer, tex, nullptr, &dst);
+}
+
+void fillRect(int x, int y, int w, int h, Color c) {
+    SDL_SetRenderDrawColor(gfx.renderer, c.r, c.g, c.b, c.a);
+    SDL_Rect r{x, y, w, h};
+    SDL_RenderFillRect(gfx.renderer, &r);
+}
+
+void fillCircle(int cx, int cy, int radius, Color c) {
+    SDL_SetRenderDrawColor(gfx.renderer, c.r, c.g, c.b, c.a);
+    for (int dy = -radius; dy <= radius; dy++) {
+        int dx = 0;
+        while ((dx + 1) * (dx + 1) + dy * dy <= radius * radius) dx++;
+        SDL_RenderDrawLine(gfx.renderer, cx - dx, cy + dy, cx + dx, cy + dy);
+    }
+}
+
+void roundedRect(int x, int y, int w, int h, int radius, Color c) {
+    if (radius > h / 2) radius = h / 2;
+    if (radius > w / 2) radius = w / 2;
+    fillRect(x + radius, y, w - 2 * radius, h, c);
+    fillRect(x, y + radius, w, h - 2 * radius, c);
+    fillCircle(x + radius, y + radius, radius, c);
+    fillCircle(x + w - radius - 1, y + radius, radius, c);
+    fillCircle(x + radius, y + h - radius - 1, radius, c);
+    fillCircle(x + w - radius - 1, y + h - radius - 1, radius, c);
+}
+
+void panel(int x, int y, int w, int h) {
+    roundedRect(x, y, w, h, 14, kBorder);
+    roundedRect(x + 2, y + 2, w - 4, h - 4, 12, kPanel);
+}
+
+bool initGraphics(std::string& error) {
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+        error = std::string("SDL_Init falhou: ") + SDL_GetError();
+        return false;
+    }
+    if (TTF_Init() != 0) {
+        error = std::string("TTF_Init falhou: ") + TTF_GetError();
+        return false;
+    }
+    if (R_FAILED(plInitialize(PlServiceType_User)) ||
+        R_FAILED(plGetSharedFontByType(&gfx.fontData, PlSharedFontType_Standard)) ||
+        !gfx.fontData.address || gfx.fontData.size == 0) {
+        error = "nao foi possivel carregar a fonte compartilhada do sistema (pl)";
+        return false;
+    }
+    gfx.plReady = true;
+    gfx.window = SDL_CreateWindow("chnxLaucher", SDL_WINDOWPOS_CENTERED,
+                                  SDL_WINDOWPOS_CENTERED, kScreenW, kScreenH,
+                                  SDL_WINDOW_FULLSCREEN);
+    if (!gfx.window) {
+        error = std::string("SDL_CreateWindow falhou: ") + SDL_GetError();
+        return false;
+    }
+    gfx.renderer = SDL_CreateRenderer(gfx.window, -1,
+                                      SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!gfx.renderer)
+        gfx.renderer = SDL_CreateRenderer(gfx.window, -1, SDL_RENDERER_SOFTWARE);
+    if (!gfx.renderer) {
+        error = std::string("SDL_CreateRenderer falhou: ") + SDL_GetError();
+        return false;
+    }
+    SDL_SetRenderDrawBlendMode(gfx.renderer, SDL_BLENDMODE_BLEND);
+    if (!fontAt(22)) {
+        error = std::string("fonte do sistema nao abriu no SDL2_ttf: ") + TTF_GetError();
+        return false;
+    }
+    return true;
+}
+
+void exitGraphics() {
+    for (auto& kv : gfx.textCache) SDL_DestroyTexture(kv.second);
+    gfx.textCache.clear();
+    gfx.textSize.clear();
+    for (auto& kv : gfx.fonts) TTF_CloseFont(kv.second);
+    gfx.fonts.clear();
+    if (gfx.renderer) SDL_DestroyRenderer(gfx.renderer);
+    if (gfx.window) SDL_DestroyWindow(gfx.window);
+    TTF_Quit();
+    SDL_Quit();
+    if (gfx.plReady) plExit();
+}
+
+std::string formatBytes(uint64_t bytes) {
+    char buf[64];
+    if (bytes >= 1024ull * 1024)
+        std::snprintf(buf, sizeof(buf), "%.1f MiB", bytes / (1024.0 * 1024.0));
+    else
+        std::snprintf(buf, sizeof(buf), "%llu KiB",
+                      static_cast<unsigned long long>(bytes / 1024));
+    return buf;
+}
+
+void drawFrame(); // defined in the UI section below
+
+void renderProgress() {
+    if (gfx.renderer) drawFrame();
 }
 
 void printProgressScreen(const std::string& title) {
-    consoleClear();
-    std::printf("chnxLaucher\n");
-    std::printf("==================================================\n\n");
-    std::printf("%s\n\n", truncateLine(title).c_str());
-    consoleUpdate(nullptr);
+    g.progressActive = true;
+    g.progressTitle = title;
+    g.progressLog.clear();
+    g.downloadPercent = -1;
+    g.downloadNow = 0;
+    g.downloadTotal = 0;
+    renderProgress();
+}
+
+void endProgressScreen() {
+    g.progressActive = false;
+    g.downloadPercent = -1;
 }
 
 void logToScreen(const std::string& line) {
-    std::printf("%s\n", truncateLine(line).c_str());
-    consoleUpdate(nullptr);
+    g.progressLog.push_back(line);
+    if (g.progressLog.size() > 9) g.progressLog.erase(g.progressLog.begin());
+    renderProgress();
 }
 
 // ---------------------------------------------------------------- users/save
@@ -105,16 +374,16 @@ bool mountSaveForUser(int index, std::string& error) {
         g.saveMounted = false;
     }
     if (index < 0 || index >= static_cast<int>(g.users.size())) {
-        error = "nenhum usuario selecionado";
+        error = "nenhum usuário selecionado";
         return false;
     }
     Result rc = fsdevMountSaveData("save", kMinecraftTitleId, g.users[index].uid);
     if (R_FAILED(rc)) {
         char buf[320];
         std::snprintf(buf, sizeof(buf),
-                      "nao foi possivel abrir o save do Minecraft (erro 0x%x). "
+                      "não foi possível abrir o save do Minecraft (erro 0x%x). "
                       "Abra o hbmenu segurando R ao iniciar um jogo (title takeover) "
-                      "e confirme que o Minecraft ja foi aberto neste usuario.",
+                      "e confirme que o Minecraft já foi aberto neste usuário.",
                       static_cast<unsigned>(rc));
         error = buf;
         return false;
@@ -135,7 +404,7 @@ void discoverUsers() {
     for (s32 i = 0; i < total; i++) {
         UserInfo info;
         info.uid = uids[static_cast<size_t>(i)];
-        info.nickname = "Usuario " + std::to_string(i + 1);
+        info.nickname = "Usuário " + std::to_string(i + 1);
         AccountProfile profile;
         if (R_SUCCEEDED(accountGetProfile(&profile, info.uid))) {
             AccountProfileBase base;
@@ -161,7 +430,7 @@ bool ensureSaveMounted(std::string& error) {
     }
     if (preferred < 0 && !g.users.empty()) preferred = 0;
     if (preferred < 0) {
-        error = "nenhum usuario encontrado no console";
+        error = "nenhum usuário encontrado no console";
         return false;
     }
     return mountSaveForUser(preferred, error);
@@ -198,21 +467,21 @@ bool ensureBackup(std::string& error) {
         logToScreen(std::string("  ") + folder + " (" +
                     std::to_string(size / (1024 * 1024)) + " MiB)...");
         if (!bedrock::copyTree(src, dest + "/" + folder, error)) {
-            error = "backup falhou, instalacao cancelada: " + error;
+            error = "backup falhou, instalação cancelada: " + error;
             return false;
         }
     }
     if (!bedrock::makeDirs(dest)) {
-        error = "backup falhou: nao foi possivel criar " + dest;
+        error = "backup falhou: não foi possível criar " + dest;
         return false;
     }
     bedrock::writeFile(dest + "/LEIA-ME.txt",
-                       "Backup automatico do chnxLaucher antes de modificar os packs.\n"
+                       "Backup automático do chnxLaucher antes de modificar os packs.\n"
                        "Para restaurar, copie as pastas de volta para games/com.mojang\n"
                        "dentro do save do Minecraft (ex.: com o JKSV/Checkpoint).\n");
     g.backupDoneThisSession = true;
     g.backupPath = dest;
-    logToScreen("Backup concluido.");
+    logToScreen("Backup concluído.");
     return true;
 }
 
@@ -223,7 +492,27 @@ struct DownloadCtx {
     std::string* memory = nullptr;
     uint64_t downloaded = 0;
     uint64_t lastShown = 0;
+    int lastPercent = -1;
+    Uint32 lastRenderMs = 0;
 };
+
+int downloadProgress(void* userdata, curl_off_t dltotal, curl_off_t dlnow,
+                     curl_off_t, curl_off_t) {
+    auto* ctx = static_cast<DownloadCtx*>(userdata);
+    if (!ctx->file) return 0;
+    if (dltotal > 0) {
+        int percent = static_cast<int>(dlnow * 100 / dltotal);
+        Uint32 now = SDL_GetTicks();
+        if (percent == ctx->lastPercent && now - ctx->lastRenderMs < 250) return 0;
+        ctx->lastPercent = percent;
+        ctx->lastRenderMs = now;
+        g.downloadPercent = percent;
+        g.downloadNow = static_cast<uint64_t>(dlnow);
+        g.downloadTotal = static_cast<uint64_t>(dltotal);
+        renderProgress();
+    }
+    return 0;
+}
 
 size_t writeToFile(void* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* ctx = static_cast<DownloadCtx*>(userdata);
@@ -235,11 +524,14 @@ size_t writeToFile(void* ptr, size_t size, size_t nmemb, void* userdata) {
         if (ctx->memory->size() > 4 * 1024 * 1024) return 0; // catalog cap
     }
     ctx->downloaded += bytes;
-    if (ctx->file && ctx->downloaded - ctx->lastShown >= 512 * 1024) {
+    // Fallback counter when the server does not report a total size
+    // (the progress callback draws the bar when it does).
+    if (ctx->file && ctx->lastPercent < 0 &&
+        ctx->downloaded - ctx->lastShown >= 512 * 1024) {
         ctx->lastShown = ctx->downloaded;
-        std::printf("\rBaixado: %llu KiB   ",
-                    static_cast<unsigned long long>(ctx->downloaded / 1024));
-        consoleUpdate(nullptr);
+        g.downloadNow = ctx->downloaded;
+        g.downloadTotal = 0;
+        renderProgress();
     }
     return bytes;
 }
@@ -248,7 +540,7 @@ bool downloadToFile(const std::string& url, const std::string& destPath, std::st
     std::string partPath = destPath + ".part";
     bedrock::removeTree(partPath);
     FILE* f = std::fopen(partPath.c_str(), "wb");
-    if (!f) { error = "nao foi possivel criar " + partPath; return false; }
+    if (!f) { error = "não foi possível criar " + partPath; return false; }
 
     CURL* curl = curl_easy_init();
     if (!curl) { std::fclose(f); error = "falha ao iniciar o download"; return false; }
@@ -257,11 +549,16 @@ bool downloadToFile(const std::string& url, const std::string& destPath, std::st
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToFile);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, downloadProgress);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &ctx);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "chnxLaucher/0.1.1 (Nintendo Switch homebrew)");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT,
+                     (std::string("chnxLaucher/") + kAppVersion +
+                      " (Nintendo Switch homebrew)").c_str());
     curl_easy_setopt(curl, CURLOPT_CAINFO, "romfs:/cacert.pem");
     CURLcode res = curl_easy_perform(curl);
     long httpCode = 0;
@@ -269,7 +566,6 @@ bool downloadToFile(const std::string& url, const std::string& destPath, std::st
     curl_easy_cleanup(curl);
     std::fflush(f);
     std::fclose(f);
-    std::printf("\n");
     if (res != CURLE_OK) {
         bedrock::removeTree(partPath);
         error = std::string("download falhou: ") + curl_easy_strerror(res) +
@@ -278,7 +574,7 @@ bool downloadToFile(const std::string& url, const std::string& destPath, std::st
     }
     bedrock::removeTree(destPath);
     if (std::rename(partPath.c_str(), destPath.c_str()) != 0) {
-        error = "nao foi possivel finalizar o arquivo baixado";
+        error = "não foi possível finalizar o arquivo baixado";
         return false;
     }
     return true;
@@ -298,7 +594,9 @@ bool downloadToString(const std::string& url, std::string& out, std::string& err
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "chnxLaucher/0.1.1 (Nintendo Switch homebrew)");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT,
+                     (std::string("chnxLaucher/") + kAppVersion +
+                      " (Nintendo Switch homebrew)").c_str());
     curl_easy_setopt(curl, CURLOPT_CAINFO, "romfs:/cacert.pem");
     CURLcode res = curl_easy_perform(curl);
     curl_easy_cleanup(curl);
@@ -331,38 +629,41 @@ void loadCatalogOffline() {
     std::vector<CatalogEntry> entries;
     if (bedrock::readFile(kCatalogCache, text) && bedrock::parseCatalog(text, entries, error)) {
         g.catalog = entries;
-        setStatus("Catalogo carregado do cache local (" + std::to_string(entries.size()) +
+        setStatus("Catálogo carregado do cache local (" + std::to_string(entries.size()) +
                   " itens). X atualiza online.");
         return;
     }
     if (bedrock::readFile("romfs:/catalog.json", text) &&
         bedrock::parseCatalog(text, entries, error)) {
         g.catalog = entries;
-        setStatus("Catalogo embutido carregado. X atualiza online.");
+        setStatus("Catálogo embutido carregado. X atualiza online.");
         return;
     }
     g.catalog.clear();
-    setStatus("Sem catalogo. Aperte X para baixar ou use a aba Locais.");
+    setStatus("Sem catálogo. Aperte X para baixar ou use a aba Locais.");
 }
 
 void refreshCatalogOnline() {
-    printProgressScreen("Atualizando catalogo...");
+    printProgressScreen("Atualizando catálogo...");
     std::string url = catalogUrl();
     logToScreen(url);
     std::string text, error;
     if (!downloadToString(url, text, error)) {
-        setStatus("Falha ao atualizar catalogo: " + error);
+        setStatus("Falha ao atualizar catálogo: " + error);
+        endProgressScreen();
         return;
     }
     std::vector<CatalogEntry> entries;
     if (!bedrock::parseCatalog(text, entries, error)) {
-        setStatus("Catalogo online invalido: " + error);
+        setStatus("Catálogo online inválido: " + error);
+        endProgressScreen();
         return;
     }
     bedrock::writeFile(kCatalogCache, text);
     g.catalog = entries;
     g.selection = 0;
-    setStatus("Catalogo atualizado: " + std::to_string(entries.size()) + " add-ons.");
+    setStatus("Catálogo atualizado: " + std::to_string(entries.size()) + " add-ons.");
+    endProgressScreen();
 }
 
 void scanLocalFiles() {
@@ -371,6 +672,143 @@ void scanLocalFiles() {
         if (bedrock::isSupportedPackageName(name) &&
             !bedrock::isDirectory(std::string(kDownloadsDir) + "/" + name))
             g.localFiles.push_back(name);
+    }
+}
+
+// ------------------------------------------------- installed detection
+// Two signals: (1) ids recorded in installed.txt when installing from the
+// catalog; (2) name matching against packs/worlds already in the save
+// (covers installs from before this version and from the Local tab).
+
+std::string stripBracketed(const std::string& s) {
+    std::string out;
+    int depth = 0;
+    for (char c : s) {
+        if (c == '(' || c == '[') depth++;
+        else if (c == ')' || c == ']') { if (depth > 0) depth--; }
+        else if (depth == 0) out += c;
+    }
+    return out;
+}
+
+// Lowercase, drop Minecraft color codes (section sign + code) and every
+// non-alphanumeric character, so "Mini Blocks [BP]" -> "miniblocks".
+std::string normalizeName(const std::string& s) {
+    std::string clean = stripBracketed(s);
+    std::string out;
+    for (size_t i = 0; i < clean.size(); i++) {
+        unsigned char c = static_cast<unsigned char>(clean[i]);
+        if (c == 0xC2 && i + 1 < clean.size() &&
+            static_cast<unsigned char>(clean[i + 1]) == 0xA7) {
+            i += 2; // skip section sign and its code character
+            continue;
+        }
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+            out += static_cast<char>(c);
+    }
+    return out;
+}
+
+std::vector<std::string> nameWords(const std::string& s) {
+    std::string clean = bedrock::toLower(stripBracketed(s));
+    std::vector<std::string> words;
+    std::string cur;
+    for (char c : clean) {
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) cur += c;
+        else {
+            if (cur.size() >= 3 && cur != "and" && cur != "the") words.push_back(cur);
+            cur.clear();
+        }
+    }
+    if (cur.size() >= 3 && cur != "and" && cur != "the") words.push_back(cur);
+    return words;
+}
+
+bool namesMatch(const std::string& catalogName, const std::string& installedName) {
+    std::string cat = normalizeName(catalogName);
+    std::string inst = normalizeName(installedName);
+    // Short pack names that are the catalog name's first word ("QoF").
+    std::vector<std::string> firstWords = nameWords(catalogName);
+    if (inst.size() >= 3 && !firstWords.empty() && firstWords[0] == inst)
+        return true;
+    if (cat.size() < 4 || inst.size() < 4) return false;
+    if (cat == inst) return true;
+    // Containment either way, with the shorter side long enough to be
+    // distinctive (avoids "No Fog" matching unrelated short names).
+    const std::string& shorter = cat.size() < inst.size() ? cat : inst;
+    const std::string& longer = cat.size() < inst.size() ? inst : cat;
+    if (shorter.size() >= 6 && longer.find(shorter) != std::string::npos) return true;
+    // Word overlap: most significant catalog words appear in the installed
+    // name (e.g. "Cobblemon: Radical Gyms" vs "Radical Gyms & Structures").
+    std::vector<std::string> words = nameWords(catalogName);
+    if (words.size() >= 2) {
+        int matched = 0;
+        for (const auto& w : words)
+            if (inst.find(w) != std::string::npos) matched++;
+        if (matched >= 2 && matched * 2 >= static_cast<int>(words.size()) + 1)
+            return true;
+    }
+    return false;
+}
+
+void loadInstalledRegistry() {
+    g.recordedInstalledIds.clear();
+    std::string text;
+    if (!bedrock::readFile(kInstalledRegistry, text)) return;
+    std::string line;
+    for (char c : text) {
+        if (c == '\n' || c == '\r') {
+            if (!line.empty()) g.recordedInstalledIds.push_back(line);
+            line.clear();
+        } else line += c;
+    }
+    if (!line.empty()) g.recordedInstalledIds.push_back(line);
+}
+
+void saveInstalledRegistry() {
+    std::string text;
+    for (const auto& id : g.recordedInstalledIds) text += id + "\n";
+    bedrock::writeFile(kInstalledRegistry, text);
+}
+
+void recordInstalledId(const std::string& id) {
+    if (id.empty()) return;
+    for (const auto& existing : g.recordedInstalledIds)
+        if (existing == id) return;
+    g.recordedInstalledIds.push_back(id);
+    saveInstalledRegistry();
+}
+
+bool isCatalogEntryInstalled(const CatalogEntry& entry) {
+    for (const auto& id : g.recordedInstalledIds)
+        if (!entry.id.empty() && id == entry.id) return true;
+    for (const auto& item : g.installed)
+        if (namesMatch(entry.name, item.name)) return true;
+    return false;
+}
+
+// After removing a pack/world, drop recorded ids that referred to it and
+// no longer match anything left in the save (e.g. both BP and RP removed).
+void pruneRegistryAfterRemoval(const std::string& removedName) {
+    bool changed = false;
+    std::vector<std::string> kept;
+    for (const auto& id : g.recordedInstalledIds) {
+        bool drop = false;
+        for (const auto& entry : g.catalog) {
+            if (entry.id == id && namesMatch(entry.name, removedName)) {
+                bool stillThere = false;
+                for (const auto& item : g.installed)
+                    if (namesMatch(entry.name, item.name)) stillThere = true;
+                drop = !stillThere;
+            }
+        }
+        if (drop) changed = true;
+        else kept.push_back(id);
+    }
+    if (changed) {
+        g.recordedInstalledIds = kept;
+        saveInstalledRegistry();
     }
 }
 
@@ -386,42 +824,46 @@ void refreshInstalled() {
 bool installFromPackageFile(const std::string& packagePath, const std::string& expectedSha256) {
     printProgressScreen("Instalando " + bedrock::baseName(packagePath));
     std::string error;
-    if (!expectedSha256.empty()) {
-        bool ok = false;
-        std::string actual = bedrock::sha256FileHex(packagePath, ok);
-        if (!ok || bedrock::toLower(actual) != bedrock::toLower(expectedSha256)) {
-            setStatus("SHA-256 nao confere. Instalacao cancelada por seguranca.");
-            return false;
+    bool ok = false;
+    do {
+        if (!expectedSha256.empty()) {
+            bool hashOk = false;
+            std::string actual = bedrock::sha256FileHex(packagePath, hashOk);
+            if (!hashOk || bedrock::toLower(actual) != bedrock::toLower(expectedSha256)) {
+                setStatus("SHA-256 não confere. Instalação cancelada por segurança.");
+                break;
+            }
+            logToScreen("SHA-256 conferido.");
         }
-        logToScreen("SHA-256 conferido.");
-    }
-    if (!ensureSaveMounted(error)) { setStatus(error); return false; }
-    if (!bedrock::pathExists(kComMojang)) {
-        // First run: create the structure Minecraft expects.
-        bedrock::makeDirs(kComMojang);
-    }
-    if (!ensureBackup(error)) { setStatus(error); return false; }
+        if (!ensureSaveMounted(error)) { setStatus(error); break; }
+        if (!bedrock::pathExists(kComMojang)) {
+            // First run: create the structure Minecraft expects.
+            bedrock::makeDirs(kComMojang);
+        }
+        if (!ensureBackup(error)) { setStatus(error); break; }
 
-    std::vector<InstalledItem> installed;
-    bool ok = bedrock::installPackage(packagePath, kComMojang, kStagingDir, installed, error,
-                                      [](const std::string& line) { logToScreen(line); });
-    if (!ok) {
-        setStatus("Instalacao falhou: " + error);
-        return false;
-    }
-    if (!commitSave(error)) {
-        setStatus("Instalado, mas " + error);
-        return false;
-    }
-    std::string names;
-    for (size_t i = 0; i < installed.size(); i++) {
-        if (i) names += ", ";
-        names += installed[i].name + " (" + installed[i].kind + ")";
-    }
-    setStatus("Instalado: " + names +
-              ". Abra o Minecraft e ative o pack nas configuracoes do mundo.");
-    refreshInstalled();
-    return true;
+        std::vector<InstalledItem> installed;
+        if (!bedrock::installPackage(packagePath, kComMojang, kStagingDir, installed, error,
+                                     [](const std::string& line) { logToScreen(line); })) {
+            setStatus("Instalação falhou: " + error);
+            break;
+        }
+        if (!commitSave(error)) {
+            setStatus("Instalado, mas " + error);
+            break;
+        }
+        std::string names;
+        for (size_t i = 0; i < installed.size(); i++) {
+            if (i) names += ", ";
+            names += installed[i].name + " (" + installed[i].kind + ")";
+        }
+        setStatus("Instalado: " + names +
+                  ". Abra o Minecraft e ative o pack nas configurações do mundo.");
+        refreshInstalled();
+        ok = true;
+    } while (false);
+    endProgressScreen();
+    return ok;
 }
 
 void installCatalogEntry(const CatalogEntry& entry) {
@@ -432,10 +874,13 @@ void installCatalogEntry(const CatalogEntry& entry) {
     std::string error;
     if (!downloadToFile(entry.url, dest, error)) {
         setStatus(error);
+        endProgressScreen();
         return;
     }
-    logToScreen("Download concluido: " + entry.fileName);
-    installFromPackageFile(dest, entry.sha256);
+    logToScreen("Download concluído: " + entry.fileName);
+    endProgressScreen();
+    if (installFromPackageFile(dest, entry.sha256))
+        recordInstalledId(entry.id);
     scanLocalFiles();
 }
 
@@ -460,20 +905,28 @@ void removeSelectedInstalled() {
     InstalledItem item = g.installed[g.selection];
     printProgressScreen("Removendo " + item.name);
     std::string error;
-    if (!ensureSaveMounted(error)) { setStatus(error); return; }
-    if (!ensureBackup(error)) { setStatus(error); return; }
-    if (!bedrock::removeInstalled(kComMojang, item, error)) {
-        setStatus("Remocao falhou: " + error);
-        return;
-    }
-    if (!commitSave(error)) { setStatus("Removido, mas " + error); return; }
-    setStatus("Removido: " + item.name);
-    refreshInstalled();
-    if (g.selection >= static_cast<int>(g.installed.size()))
-        g.selection = g.installed.empty() ? 0 : static_cast<int>(g.installed.size()) - 1;
+    do {
+        if (!ensureSaveMounted(error)) { setStatus(error); break; }
+        if (!ensureBackup(error)) { setStatus(error); break; }
+        if (!bedrock::removeInstalled(kComMojang, item, error)) {
+            setStatus("Remoção falhou: " + error);
+            break;
+        }
+        if (!commitSave(error)) { setStatus("Removido, mas " + error); break; }
+        setStatus("Removido: " + item.name);
+        refreshInstalled();
+        pruneRegistryAfterRemoval(item.name);
+        if (g.selection >= static_cast<int>(g.installed.size()))
+            g.selection = g.installed.empty() ? 0 : static_cast<int>(g.installed.size()) - 1;
+    } while (false);
+    endProgressScreen();
 }
 
 std::string promptUrl() {
+    // System keyboard applet. Present one last frame first and stop
+    // rendering while the applet owns the screen (standard SDL2 homebrew
+    // pattern); the main loop redraws right after we return.
+    drawFrame();
     SwkbdConfig kbd;
     if (R_FAILED(swkbdCreate(&kbd, 0))) return "";
     swkbdConfigMakePresetDefault(&kbd);
@@ -494,69 +947,319 @@ int currentListSize() {
     return static_cast<int>(g.installed.size());
 }
 
-void draw() {
-    consoleClear();
-    std::printf("chnxLaucher 0.1.1 - add-ons do Minecraft Bedrock\n");
-    std::string userLine = "Usuario: ";
+bool statusLooksLikeError(const std::string& s) {
+    std::string lower = bedrock::toLower(s);
+    return lower.find("falha") != std::string::npos ||
+           lower.find("erro") != std::string::npos ||
+           lower.find("não foi possível") != std::string::npos ||
+           lower.find("cancelada") != std::string::npos ||
+           lower.find("sem catálogo") != std::string::npos;
+}
+
+bool statusLooksLikeSuccess(const std::string& s) {
+    return s.rfind("Instalado:", 0) == 0 || s.rfind("Removido:", 0) == 0 ||
+           s.rfind("Catálogo atualizado", 0) == 0;
+}
+
+std::string kindBadge(const std::string& kind) {
+    if (kind == "behavior") return "BP";
+    if (kind == "resource") return "RP";
+    if (kind == "skin") return "SKIN";
+    if (kind == "world") return "MUNDO";
+    return kind;
+}
+
+void drawHeader() {
+    // Logo block: grass-green square with a darker base, Minecraft-ish.
+    roundedRect(36, 26, 56, 56, 10, kGreen);
+    fillRect(36, 62, 56, 20, kGreenDark);
+    drawText("ch", 48, 36, 30, kWhite);
+    drawText("chnxLaucher", 108, 24, 42, kText);
+    int titleW = measureText("chnxLaucher", 42).first;
+    std::string ver = std::string("v") + kAppVersion;
+    int verW = measureText(ver, 20).first;
+    roundedRect(108 + titleW + 16, 38, verW + 20, 30, 15, kGreenDark);
+    drawText(ver, 108 + titleW + 26, 42, 20, kGreenSoft);
+    drawText("Add-ons do Minecraft Bedrock direto no Switch", 110, 72, 20, kMuted);
+
+    // User pill, right aligned.
+    std::string userLine = "Usuário: ";
     if (g.userIndex >= 0 && g.userIndex < static_cast<int>(g.users.size()))
         userLine += g.users[g.userIndex].nickname;
     else if (!g.users.empty())
-        userLine += g.users[0].nickname + " (nao montado)";
+        userLine += g.users[0].nickname + " (save não montado)";
     else
         userLine += "nenhum";
-    userLine += "   [Y] trocar usuario   [+] sair";
-    std::printf("%s\n", truncateLine(userLine).c_str());
-    std::printf("[< >] abas: %s | %s | %s\n",
-                g.view == View::Catalog ? "*Catalogo*" : "Catalogo",
-                g.view == View::Local ? "*Locais*" : "Locais",
-                g.view == View::Installed ? "*Instalados*" : "Instalados");
-    std::printf("==================================================\n");
+    userLine = fitText(userLine, 21, 420);
+    int pillW = measureText(userLine, 21).first + 36;
+    roundedRect(kScreenW - 36 - pillW, 34, pillW, 42, 21, kPanelAlt);
+    fillCircle(kScreenW - 36 - pillW + 20, 55, 6, kGreen);
+    drawText(userLine, kScreenW - 36 - pillW + 36, 43, 21, kText);
+}
 
-    const int pageSize = 14;
-    int total = currentListSize();
-    int start = 0;
-    if (g.selection >= pageSize) start = g.selection - pageSize + 1;
-    if (total == 0) {
-        if (g.view == View::Catalog)
-            std::printf("(catalogo vazio - aperte X para atualizar online)\n");
-        else if (g.view == View::Local)
-            std::printf("(nenhum arquivo em sdmc:/switch/chnxLaucher/downloads/)\n");
-        else
-            std::printf("(nenhum pack/mundo encontrado no save)\n");
+void drawTabs() {
+    struct Tab { const char* label; View view; int count; };
+    Tab tabs[] = {
+        {"Catálogo", View::Catalog, static_cast<int>(g.catalog.size())},
+        {"Locais", View::Local, static_cast<int>(g.localFiles.size())},
+        {"Instalados", View::Installed, static_cast<int>(g.installed.size())},
+    };
+    int x = 36;
+    for (const auto& tab : tabs) {
+        std::string label = std::string(tab.label) + "  (" + std::to_string(tab.count) + ")";
+        int w = measureText(label, 24).first + 52;
+        bool active = g.view == tab.view;
+        roundedRect(x, 104, w, 48, 12, active ? kGreen : kPanelAlt);
+        drawText(label, x + 26, 114, 24, active ? kWhite : kMuted);
+        x += w + 14;
     }
-    for (int i = start; i < total && i < start + pageSize; i++) {
-        std::string line;
+    int total = currentListSize();
+    std::string position = total > 0 ? std::to_string(g.selection + 1) + " / " +
+                                           std::to_string(total)
+                                     : "0 / 0";
+    int posW = measureText(position, 22).first;
+    drawText(position, kScreenW - 36 - posW, 116, 22, kCyan);
+    if (g.view == View::Catalog) {
+        std::string legend = "OK = já instalado";
+        int lw = measureText(legend, 20).first;
+        drawText(legend, kScreenW - 36 - posW - lw - 24, 118, 20, kGreenSoft);
+    }
+}
+
+void drawList() {
+    const int x = 36, y = 166, w = 712, h = 428;
+    panel(x, y, w, h);
+    int total = currentListSize();
+    if (total == 0) {
+        std::string msg;
+        if (g.view == View::Catalog)
+            msg = "Catálogo vazio — aperte X para atualizar online.";
+        else if (g.view == View::Local)
+            msg = "Nenhum arquivo em sdmc:/switch/chnxLaucher/downloads/";
+        else
+            msg = "Nenhum pack/mundo encontrado no save.";
+        for (size_t i = 0; i < wrapTextPx(msg, 23, w - 56, 3).size(); i++)
+            drawText(wrapTextPx(msg, 23, w - 56, 3)[i], x + 28, y + 28 + static_cast<int>(i) * 32,
+                     23, kMuted);
+        return;
+    }
+    int start = 0;
+    if (total > kListVisible) {
+        start = g.selection - kListVisible / 2;
+        if (start < 0) start = 0;
+        if (start > total - kListVisible) start = total - kListVisible;
+    }
+    const int rowH = 27;
+    const int listX = x + 14, listY = y + 10, listW = w - 28 - 14; // room for scrollbar
+    for (int i = start; i < total && i < start + kListVisible; i++) {
+        int rowY = listY + (i - start) * rowH;
+        bool selected = i == g.selection;
+        if (selected) roundedRect(listX, rowY - 2, listW, rowH, 8, kGreenDark);
+
+        std::string name, meta;
+        bool installedMark = false;
         if (g.view == View::Catalog) {
             const auto& e = g.catalog[i];
-            line = e.name;
-            if (!e.version.empty()) line += " v" + e.version;
-            if (!e.minecraftVersion.empty()) line += "  [MC " + e.minecraftVersion + "]";
-            if (!e.author.empty()) line += "  por " + e.author;
+            name = e.name;
+            if (!e.version.empty()) meta = "v" + e.version;
+            if (!e.minecraftVersion.empty())
+                meta += (meta.empty() ? "" : "  ") + std::string("MC ") + e.minecraftVersion;
+            installedMark = isCatalogEntryInstalled(e);
         } else if (g.view == View::Local) {
-            line = g.localFiles[i];
+            name = g.localFiles[i];
+            meta = formatBytes(bedrock::treeSize(std::string(kDownloadsDir) + "/" + name));
         } else {
             const auto& item = g.installed[i];
-            line = "[" + item.kind + "] " + item.name;
+            name = item.name;
+            meta = kindBadge(item.kind);
         }
-        std::printf("%s %s\n", i == g.selection ? ">" : " ", truncateLine(line, 76).c_str());
+        int textX = listX + 14;
+        if (installedMark) {
+            roundedRect(textX, rowY + 2, 40, 20, 10, kGreen);
+            drawText("OK", textX + 8, rowY + 2, 17, kWhite);
+            textX += 52;
+        }
+        int metaW = meta.empty() ? 0 : measureText(meta, 19).first + 16;
+        drawText(fitText(name, 22, listX + listW - textX - metaW), textX, rowY, 22,
+                 selected ? kWhite : kText);
+        if (!meta.empty())
+            drawText(meta, listX + listW - metaW + 2, rowY + 3, 19,
+                     selected ? kGreenSoft : kMuted);
     }
+    // Scrollbar
+    if (total > kListVisible) {
+        int trackX = x + w - 20, trackY = y + 12, trackH = h - 24;
+        roundedRect(trackX, trackY, 6, trackH, 3, kPanelAlt);
+        int thumbH = std::max(28, trackH * kListVisible / total);
+        int thumbY = trackY + (trackH - thumbH) * start / (total - kListVisible);
+        roundedRect(trackX, thumbY, 6, thumbH, 3, kGreen);
+    }
+}
 
-    std::printf("==================================================\n");
+void drawDetails() {
+    const int x = 764, y = 166, w = 480, h = 428;
+    panel(x, y, w, h);
+    const int innerX = x + 26, innerW = w - 52;
+    int cy = y + 22;
+
+    std::string title, meta1, meta2, description;
+    bool installedMark = false;
     if (g.view == View::Catalog && g.selection < static_cast<int>(g.catalog.size())) {
         const auto& e = g.catalog[g.selection];
-        if (!e.description.empty())
-            std::printf("%s\n", truncateLine(e.description).c_str());
-    }
-    if (g.pending != Pending::None) {
-        std::printf("CONFIRMAR? Aperte [A] de novo para continuar ou [B] para cancelar.\n");
-        std::printf("Um backup dos packs atuais sera feito antes de mexer no save.\n");
+        title = e.name;
+        if (!e.author.empty()) meta1 = "por " + e.author;
+        if (!e.version.empty()) meta2 = "Versão " + e.version;
+        if (!e.minecraftVersion.empty())
+            meta2 += (meta2.empty() ? "" : "   ") + std::string("Minecraft ") + e.minecraftVersion;
+        description = e.description;
+        installedMark = isCatalogEntryInstalled(e);
+    } else if (g.view == View::Local && g.selection < static_cast<int>(g.localFiles.size())) {
+        const std::string& name = g.localFiles[g.selection];
+        title = name;
+        meta1 = "Arquivo local no cartão SD";
+        meta2 = formatBytes(bedrock::treeSize(std::string(kDownloadsDir) + "/" + name));
+        description = "Aperte A duas vezes para instalar no save do Minecraft. "
+                      "Um backup dos packs atuais é feito antes.";
+    } else if (g.view == View::Installed && g.selection < static_cast<int>(g.installed.size())) {
+        const auto& item = g.installed[g.selection];
+        title = item.name;
+        meta1 = "Tipo: " + kindBadge(item.kind) + " (" + item.kind + ")";
+        if (!item.uuid.empty()) meta2 = "UUID: " + item.uuid;
+        description = "Aperte A duas vezes para remover do save. "
+                      "Um backup dos packs atuais é feito antes.";
+        installedMark = true;
     } else {
-        std::printf("[A] %s   [X] %s   [-] baixar por URL\n",
-                    g.view == View::Installed ? "remover" : "baixar e instalar",
-                    g.view == View::Catalog ? "atualizar catalogo" : "recarregar lista");
+        title = "Nada selecionado";
+        description = "Use as setas para navegar pela lista.";
     }
-    std::printf("\n%s\n", truncateLine(g.status).c_str());
-    consoleUpdate(nullptr);
+
+    for (const auto& line : wrapTextPx(title, 32, innerW, 3)) {
+        drawText(line, innerX, cy, 32, kText);
+        cy += 40;
+    }
+    cy += 2;
+    if (!meta1.empty()) { drawText(fitText(meta1, 21, innerW), innerX, cy, 21, kMuted); cy += 30; }
+    if (!meta2.empty()) { drawText(fitText(meta2, 21, innerW), innerX, cy, 21, kMuted); cy += 30; }
+    if (installedMark) {
+        cy += 4;
+        std::string chip = "INSTALADO";
+        int chipW = measureText(chip, 20).first + 32;
+        roundedRect(innerX, cy, chipW, 34, 17, kGreen);
+        drawText(chip, innerX + 16, cy + 5, 20, kWhite);
+        cy += 48;
+    }
+    fillRect(innerX, cy + 4, innerW, 2, kBorder);
+    cy += 20;
+    int maxLines = std::max(1, (y + h - 20 - cy) / 30);
+    for (const auto& line : wrapTextPx(description, 22, innerW, static_cast<size_t>(maxLines))) {
+        drawText(line, innerX, cy, 22, kText);
+        cy += 30;
+    }
+}
+
+void drawStatusAndFooter() {
+    // Status pill
+    Color statusColor = statusLooksLikeError(g.status) ? kRed
+                        : statusLooksLikeSuccess(g.status) ? kGreenSoft : kCyan;
+    roundedRect(36, 606, kScreenW - 72, 44, 12, kPanelAlt);
+    fillCircle(62, 628, 7, statusColor);
+    drawText(fitText(g.status, 21, kScreenW - 72 - 64), 82, 615, 21, statusColor);
+
+    std::string action = g.view == View::Installed ? "remover" : "instalar";
+    std::string refresh = g.view == View::Catalog ? "atualizar" : "recarregar";
+    std::string footer = "Cima/Baixo navegar   Esq/Dir abas   L/R página   A " + action +
+                         "   X " + refresh + "   Y usuário   - URL direta   + sair";
+    int fw = measureText(footer, 20).first;
+    drawText(footer, (kScreenW - fw) / 2, 664, 20, kMuted);
+}
+
+std::string pendingDescription() {
+    if (g.pending == Pending::InstallCatalog &&
+        g.selection < static_cast<int>(g.catalog.size()))
+        return "Instalar \"" + g.catalog[g.selection].name + "\"?";
+    if (g.pending == Pending::InstallLocal &&
+        g.selection < static_cast<int>(g.localFiles.size()))
+        return "Instalar \"" + g.localFiles[g.selection] + "\"?";
+    if (g.pending == Pending::RemoveInstalled &&
+        g.selection < static_cast<int>(g.installed.size()))
+        return "Remover \"" + g.installed[g.selection].name + "\"?";
+    return "Confirmar?";
+}
+
+void drawConfirmOverlay() {
+    fillRect(0, 0, kScreenW, kScreenH, Color{0, 0, 0, 170});
+    const int w = 680, h = 280, x = (kScreenW - w) / 2, y = (kScreenH - h) / 2;
+    roundedRect(x, y, w, h, 18, kBorder);
+    roundedRect(x + 2, y + 2, w - 4, h - 4, 16, kPanel);
+    int cy = y + 34;
+    for (const auto& line : wrapTextPx(pendingDescription(), 30, w - 72, 2)) {
+        int lw = measureText(line, 30).first;
+        drawText(line, x + (w - lw) / 2, cy, 30, kText);
+        cy += 40;
+    }
+    cy += 6;
+    std::string warn = "Um backup dos packs atuais será feito antes de mexer no save.";
+    for (const auto& line : wrapTextPx(warn, 21, w - 72, 2)) {
+        int lw = measureText(line, 21).first;
+        drawText(line, x + (w - lw) / 2, cy, 21, kYellow);
+        cy += 30;
+    }
+    // Buttons
+    const int btnW = 240, btnH = 54, btnY = y + h - 34 - btnH;
+    roundedRect(x + w / 2 - btnW - 14, btnY, btnW, btnH, 14, kGreen);
+    std::string yes = "A  Confirmar";
+    drawText(yes, x + w / 2 - btnW - 14 + (btnW - measureText(yes, 24).first) / 2,
+             btnY + 13, 24, kWhite);
+    roundedRect(x + w / 2 + 14, btnY, btnW, btnH, 14, kPanelAlt);
+    std::string no = "B  Cancelar";
+    drawText(no, x + w / 2 + 14 + (btnW - measureText(no, 24).first) / 2,
+             btnY + 13, 24, kText);
+}
+
+void drawProgressOverlay() {
+    fillRect(0, 0, kScreenW, kScreenH, Color{0, 0, 0, 170});
+    const int w = 860, h = 430, x = (kScreenW - w) / 2, y = (kScreenH - h) / 2;
+    roundedRect(x, y, w, h, 18, kBorder);
+    roundedRect(x + 2, y + 2, w - 4, h - 4, 16, kPanel);
+    int cy = y + 32;
+    for (const auto& line : wrapTextPx(g.progressTitle, 30, w - 72, 2)) {
+        drawText(line, x + 36, cy, 30, kCyan);
+        cy += 40;
+    }
+    cy += 8;
+    if (g.downloadPercent >= 0) {
+        const int barX = x + 36, barW = w - 72, barH = 30;
+        roundedRect(barX, cy, barW, barH, 15, kPanelAlt);
+        int fillW = barW * g.downloadPercent / 100;
+        if (fillW > 0) roundedRect(barX, cy, std::max(fillW, 30), barH, 15, kGreen);
+        std::string pct = std::to_string(g.downloadPercent) + "%   " +
+                          formatBytes(g.downloadNow) + " / " + formatBytes(g.downloadTotal);
+        int pw = measureText(pct, 21).first;
+        drawText(pct, x + (w - pw) / 2, cy + 4, 21, kWhite);
+        cy += barH + 20;
+    } else if (g.downloadNow > 0) {
+        drawText("Baixado: " + formatBytes(g.downloadNow), x + 36, cy, 22, kText);
+        cy += 36;
+    }
+    for (const auto& line : g.progressLog) {
+        if (cy > y + h - 44) break;
+        drawText(fitText(line, 20, w - 72), x + 36, cy, 20, kMuted);
+        cy += 28;
+    }
+}
+
+void drawFrame() {
+    if (!gfx.renderer) return;
+    SDL_SetRenderDrawColor(gfx.renderer, kBg.r, kBg.g, kBg.b, 255);
+    SDL_RenderClear(gfx.renderer);
+    drawHeader();
+    drawTabs();
+    drawList();
+    drawDetails();
+    drawStatusAndFooter();
+    if (g.progressActive) drawProgressOverlay();
+    else if (g.pending != Pending::None) drawConfirmOverlay();
+    SDL_RenderPresent(gfx.renderer);
 }
 
 void switchView(int delta) {
@@ -567,22 +1270,23 @@ void switchView(int delta) {
     g.selection = 0;
     g.pending = Pending::None;
     if (g.view == View::Local) scanLocalFiles();
-    if (g.view == View::Installed) refreshInstalled();
+    if (g.view == View::Installed || g.view == View::Catalog) refreshInstalled();
 }
 
 void cycleUser() {
-    if (g.users.empty()) { setStatus("Nenhum usuario encontrado."); return; }
+    if (g.users.empty()) { setStatus("Nenhum usuário encontrado."); return; }
     int next = (g.userIndex + 1) % static_cast<int>(g.users.size());
     std::string error;
-    printProgressScreen("Trocando de usuario...");
+    printProgressScreen("Trocando de usuário...");
     if (mountSaveForUser(next, error)) {
-        setStatus("Usuario: " + g.users[next].nickname +
+        setStatus("Usuário: " + g.users[next].nickname +
                   (g.users[next].hasMinecraftSave ? " (save do Minecraft encontrado)"
-                                                  : " (save nao confirmado)"));
-        if (g.view == View::Installed) refreshInstalled();
+                                                  : " (save não confirmado)"));
+        refreshInstalled();
     } else {
         setStatus(error);
     }
+    endProgressScreen();
 }
 
 void confirmAction() {
@@ -603,7 +1307,6 @@ void confirmAction() {
 
 int main(int argc, char** argv) {
     (void)argc; (void)argv;
-    consoleInit(nullptr);
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&g.pad);
 
@@ -612,6 +1315,25 @@ int main(int argc, char** argv) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
     accountInitialize(AccountServiceType_Application);
 
+    std::string gfxError;
+    if (!initGraphics(gfxError)) {
+        // Last-resort text screen so the failure is visible on hardware.
+        consoleInit(nullptr);
+        std::printf("chnxLaucher %s\n\nFalha ao iniciar a interface grafica:\n%s\n\n"
+                    "Aperte + para sair.\n", kAppVersion, gfxError.c_str());
+        consoleUpdate(nullptr);
+        while (appletMainLoop()) {
+            padUpdate(&g.pad);
+            if (padGetButtonsDown(&g.pad) & HidNpadButton_Plus) break;
+        }
+        consoleExit(nullptr);
+        accountExit();
+        curl_global_cleanup();
+        socketExit();
+        romfsExit();
+        return 1;
+    }
+
     bedrock::makeDirs(kAppDir);
     bedrock::makeDirs(kDownloadsDir);
     bedrock::makeDirs(kBackupsDir);
@@ -619,17 +1341,24 @@ int main(int argc, char** argv) {
         bedrock::writeFile(kCatalogUrlFile, std::string(kDefaultCatalogUrl) + "\n");
     }
 
-    printProgressScreen("Procurando usuarios e o save do Minecraft...");
+    printProgressScreen("Procurando usuários e o save do Minecraft...");
     discoverUsers();
     std::string error;
     if (!ensureSaveMounted(error)) {
         setStatus(error);
     } else if (g.userIndex >= 0) {
-        setStatus("Usuario: " + g.users[g.userIndex].nickname +
+        setStatus("Usuário: " + g.users[g.userIndex].nickname +
                   ". Escolha um add-on e aperte A.");
     }
     loadCatalogOffline();
+    loadInstalledRegistry();
     scanLocalFiles();
+    refreshInstalled();
+    endProgressScreen();
+
+    // Left-stick navigation with key repeat.
+    int stickDir = 0;
+    Uint32 stickNextMs = 0;
 
     while (appletMainLoop()) {
         padUpdate(&g.pad);
@@ -637,14 +1366,35 @@ int main(int argc, char** argv) {
         if (down & HidNpadButton_Plus) break;
 
         int total = currentListSize();
-        if (down & HidNpadButton_Down) {
+        auto moveSelection = [&](int delta) {
             g.pending = Pending::None;
-            if (total > 0) g.selection = (g.selection + 1) % total;
-        }
-        if (down & HidNpadButton_Up) {
+            if (total > 0) g.selection = (g.selection + delta % total + total) % total;
+        };
+        if (down & HidNpadButton_Down) moveSelection(1);
+        if (down & HidNpadButton_Up) moveSelection(-1);
+        if (down & HidNpadButton_R) { // page down, clamped (no wrap)
             g.pending = Pending::None;
-            if (total > 0) g.selection = (g.selection - 1 + total) % total;
+            if (total > 0) g.selection = std::min(g.selection + kListVisible, total - 1);
         }
+        if (down & HidNpadButton_L) {
+            g.pending = Pending::None;
+            g.selection = std::max(g.selection - kListVisible, 0);
+        }
+
+        HidAnalogStickState stick = padGetStickPos(&g.pad, 0);
+        int dir = stick.y < -16000 ? 1 : stick.y > 16000 ? -1 : 0;
+        Uint32 nowMs = SDL_GetTicks();
+        if (dir != stickDir) {
+            stickDir = dir;
+            if (dir != 0) {
+                moveSelection(dir);
+                stickNextMs = nowMs + 380; // initial delay, then repeat
+            }
+        } else if (dir != 0 && nowMs >= stickNextMs) {
+            moveSelection(dir);
+            stickNextMs = nowMs + 110;
+        }
+
         if (down & HidNpadButton_Right) switchView(1);
         if (down & HidNpadButton_Left) switchView(-1);
         if (down & HidNpadButton_Y) cycleUser();
@@ -669,17 +1419,17 @@ int main(int argc, char** argv) {
                 else g.pending = Pending::RemoveInstalled;
             }
         }
-        draw();
+        drawFrame();
     }
 
     if (g.saveMounted) {
         fsdevCommitDevice("save");
         fsdevUnmountDevice("save");
     }
+    exitGraphics();
     accountExit();
     curl_global_cleanup();
     socketExit();
     romfsExit();
-    consoleExit(nullptr);
     return 0;
 }
