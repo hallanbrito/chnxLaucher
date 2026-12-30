@@ -10,6 +10,39 @@
             "sha256": "9a2d7e804954528f8a74872ee1837d3ba42fe0ef3d8ffce7ddd19dea1d5432e1",
             "url": "https://raw.githubusercontent.com/hallanbrito/chnxLaucher/main/samples/chnx-test-pack.mcpack",
             "version": "0.1.0"
+        },
+        {
+            "author": "aitji",
+            "description": "Melhorias de qualidade de vida estilo vanilla, sem tirar conquistas. Ative BP e RP no mundo.",
+            "file_name": "QoF-1.7.0.mcaddon",
+            "id": "qof",
+            "minecraft_version": "1.26.52+",
+            "name": "QoF - Quality of Feature",
+            "sha256": "d201ee3ade3e3dc22fd3555b3bb862864e8dcb57acb957363c26360c7878ae90",
+            "url": "https://github.com/aitji/QoF/releases/download/v1.7.0/QoF-1.7.0.mcaddon",
+            "version": "1.7.0"
+        },
+        {
+            "author": "ForestOfLight",
+            "description": "Ferramentas tecnicas e de administracao para mundos e servidores Bedrock. Ative BP e RP.",
+            "file_name": "Canopy-v1.6.4.mcaddon",
+            "id": "canopy",
+            "minecraft_version": "1.26.70+",
+            "name": "Canopy",
+            "sha256": "33033295435b6fd9a7383651805e45f542ff29aaa01422dfb683cec8dbbf841f",
+            "url": "https://github.com/ForestOfLight/Canopy/releases/download/v1.6.4/Canopy-v1.6.4.mcaddon",
+            "version": "1.6.4"
+        },
+        {
+            "author": "SIsilicon",
+            "description": "Editor de construcoes estilo WorldEdit para Bedrock. Ative BP e RP no mundo.",
+            "file_name": "WorldEdit.mcaddon",
+            "id": "worldedit-be",
+            "minecraft_version": "1.26.60+",
+            "name": "WorldEdit Bedrock Edition",
+            "sha256": "49eecde30a38cc04c83e8fa8d958a594a729a9d134adb988ff34137e879c355c",
+            "url": "https://github.com/SIsilicon/WorldEdit-BE/releases/download/v0.11.0/WorldEdit.mcaddon",
+            "version": "0.11.0"
         }
     ]
 }
