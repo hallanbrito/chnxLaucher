@@ -1,0 +1,93 @@
+name: Release
+
+# Publica uma release com chnxLaucher.nro + pacote do SD.
+# O auto-update do app procura exatamente o asset "chnxLaucher.nro"
+# na release mais recente, entao o nome do asset nao pode mudar.
+#
+# Uso: criar e enviar uma tag vX.Y.Z (ex.: v0.3.1), ou rodar este
+# workflow manualmente informando uma tag ja existente.
+# A tag precisa bater com APP_VERSION do Makefile.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da release (ex.: v0.3.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  testes-nucleo:
+    name: Testes do nucleo (PC)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Instalar zlib
+        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev
+      - name: Rodar testes
+        run: python3 tests/run_tests.py
+
+  build-nro:
+    name: Compilar .nro (devkitPro)
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64:latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Conferir versao (tag x Makefile)
+        run: |
+          version=$(grep -E '^APP_VERSION' Makefile | awk '{print $3}')
+          echo "APP_VERSION=$version TAG=$TAG"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::Tag $TAG nao bate com APP_VERSION $version do Makefile"
+            exit 1
+          fi
+      - name: Compilar
+        run: make -j$(nproc)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chnxLaucher-nro
+          path: chnxLaucher.nro
+
+  publicar-release:
+    name: Publicar release
+    needs: [testes-nucleo, build-nro]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: chnxLaucher-nro
+      - name: Montar pacote do cartao SD
+        run: |
+          mkdir -p dist/switch/chnxLaucher/downloads
+          cp chnxLaucher.nro dist/switch/
+          if [ -f samples/chnx-test-pack.mcpack ]; then
+            cp samples/chnx-test-pack.mcpack dist/switch/chnxLaucher/downloads/
+          fi
+          echo "https://raw.githubusercontent.com/hallanbrito/chnxLaucher/main/catalog.json" \
+            > dist/switch/chnxLaucher/catalog_url.txt
+          cp README.md dist/LEIA-ME.md
+          cd dist && zip -r "../chnxLaucher-${TAG}-sd.zip" switch LEIA-ME.md
+      - name: Publicar release no GitHub
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: chnxLaucher ${{ env.TAG }}
+          generate_release_notes: true
+          files: |
+            chnxLaucher.nro
+            chnxLaucher-${{ env.TAG }}-sd.zip
