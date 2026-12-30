@@ -381,6 +381,8 @@ bool parseCatalog(const std::string& jsonText, std::vector<CatalogEntry>& entrie
         e.fileName = node.getString("file_name");
         if (e.fileName.empty()) e.fileName = node.getString("fileName");
         e.sha256 = toLower(node.getString("sha256"));
+        e.image = node.getString("image");
+        if (e.image.rfind("https://", 0) != 0) e.image.clear();
         if (e.name.empty() || e.url.empty()) continue;
         if (e.url.rfind("https://", 0) != 0 && e.url.rfind("http://", 0) != 0) continue;
         if (e.fileName.empty()) {

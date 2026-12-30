@@ -14,6 +14,7 @@
 #include <curl/curl.h>
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
+#include <SDL2/SDL_image.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -32,7 +33,7 @@
 namespace {
 
 constexpr u64 kMinecraftTitleId = 0x0100D71004694000ULL;
-const char* kAppVersion = "0.3.1";
+const char* kAppVersion = "0.3.2";
 const char* kUpdateApiUrl =
     "https://api.github.com/repos/hallanbrito/chnxLaucher/releases/latest";
 const char* kUpdateTmpPath = "sdmc:/switch/chnxLaucher/update.tmp";
@@ -45,6 +46,7 @@ const char* kBackupsDir = "sdmc:/switch/chnxLaucher/backups";
 const char* kCatalogCache = "sdmc:/switch/chnxLaucher/catalog.json";
 const char* kCatalogUrlFile = "sdmc:/switch/chnxLaucher/catalog_url.txt";
 const char* kInstalledRegistry = "sdmc:/switch/chnxLaucher/installed.txt";
+const char* kImagesDir = "sdmc:/switch/chnxLaucher/images";
 const char* kDefaultCatalogUrl =
     "https://raw.githubusercontent.com/hallanbrito/chnxLaucher/main/catalog.json";
 const char* kComMojang = "save:/games/com.mojang";
@@ -131,6 +133,13 @@ struct Gfx {
     // Rendered-text cache: key = size|rgba|text
     std::map<std::string, SDL_Texture*> textCache;
     std::map<std::string, std::pair<int, int>> textSize;
+    // Add-on images: texture LRU by catalog id + ids already tried this
+    // session (so a failed/slow download never repeats every frame).
+    std::map<std::string, SDL_Texture*> imageCache;
+    std::map<std::string, std::pair<int, int>> imageSize;
+    std::vector<std::string> imageLru; // oldest first
+    std::map<std::string, bool> imageTried;
+    bool imgReady = false;
 };
 
 Gfx gfx;
@@ -299,6 +308,9 @@ bool initGraphics(std::string& error) {
         error = std::string("TTF_Init falhou: ") + TTF_GetError();
         return false;
     }
+    // Images are optional: if SDL2_image fails, the app still runs and
+    // the details panel shows a placeholder instead.
+    gfx.imgReady = (IMG_Init(IMG_INIT_PNG | IMG_INIT_JPG | IMG_INIT_WEBP) != 0);
     if (R_FAILED(plInitialize(PlServiceType_User)) ||
         R_FAILED(plGetSharedFontByType(&gfx.fontData, PlSharedFontType_Standard)) ||
         !gfx.fontData.address || gfx.fontData.size == 0) {
@@ -330,6 +342,10 @@ bool initGraphics(std::string& error) {
 }
 
 void exitGraphics() {
+    for (auto& kv : gfx.imageCache) SDL_DestroyTexture(kv.second);
+    gfx.imageCache.clear();
+    gfx.imageSize.clear();
+    gfx.imageLru.clear();
     for (auto& kv : gfx.textCache) SDL_DestroyTexture(kv.second);
     gfx.textCache.clear();
     gfx.textSize.clear();
@@ -337,6 +353,7 @@ void exitGraphics() {
     gfx.fonts.clear();
     if (gfx.renderer) SDL_DestroyRenderer(gfx.renderer);
     if (gfx.window) SDL_DestroyWindow(gfx.window);
+    if (gfx.imgReady) IMG_Quit();
     TTF_Quit();
     SDL_Quit();
     if (gfx.plReady) plExit();
@@ -626,6 +643,112 @@ bool downloadToString(const std::string& url, std::string& out, std::string& err
         return false;
     }
     return true;
+}
+
+// ------------------------------------------------------------- add-on images
+// Downloaded on demand (first time an item is selected), cached on the SD
+// at sdmc:/switch/chnxLaucher/images/<id>.img and as an LRU of textures.
+// Short timeout and one attempt per item per session: a slow or dead
+// image host must never stall navigation. Failures show a placeholder.
+
+constexpr uint64_t kMaxImageBytes = 2 * 1024 * 1024;
+constexpr size_t kMaxImageTextures = 12;
+
+std::string imageCachePath(const std::string& id) {
+    std::string safe;
+    for (char c : id) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '_';
+        safe += ok ? c : '_';
+    }
+    if (safe.empty()) safe = "addon";
+    return std::string(kImagesDir) + "/" + safe + ".img";
+}
+
+bool downloadImageFile(const std::string& url, const std::string& destPath) {
+    std::string partPath = destPath + ".part";
+    bedrock::removeTree(partPath);
+    FILE* f = std::fopen(partPath.c_str(), "wb");
+    if (!f) return false;
+    CURL* curl = curl_easy_init();
+    if (!curl) { std::fclose(f); bedrock::removeTree(partPath); return false; }
+    DownloadCtx ctx;
+    ctx.file = f;
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToFile);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 3L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 4L);
+    curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE,
+                     static_cast<curl_off_t>(kMaxImageBytes));
+    curl_easy_setopt(curl, CURLOPT_USERAGENT,
+                     (std::string("chnxLaucher/") + kAppVersion +
+                      " (Nintendo Switch homebrew)").c_str());
+    curl_easy_setopt(curl, CURLOPT_CAINFO, "romfs:/cacert.pem");
+    CURLcode res = curl_easy_perform(curl);
+    curl_easy_cleanup(curl);
+    std::fflush(f);
+    std::fclose(f);
+    uint64_t size = bedrock::treeSize(partPath);
+    if (res != CURLE_OK || size == 0 || size > kMaxImageBytes) {
+        bedrock::removeTree(partPath);
+        return false;
+    }
+    bedrock::removeTree(destPath);
+    return std::rename(partPath.c_str(), destPath.c_str()) == 0;
+}
+
+// Returns the texture for a catalog entry image, or nullptr for the
+// placeholder. Called from drawDetails; only the first call per item
+// can block (bounded by the download timeout), the rest are cache hits.
+SDL_Texture* catalogImageTexture(const CatalogEntry& entry) {
+    if (!gfx.imgReady || entry.image.empty()) return nullptr;
+    auto it = gfx.imageCache.find(entry.id);
+    if (it != gfx.imageCache.end()) {
+        // Refresh LRU position.
+        auto& lru = gfx.imageLru;
+        lru.erase(std::remove(lru.begin(), lru.end(), entry.id), lru.end());
+        lru.push_back(entry.id);
+        return it->second;
+    }
+    if (gfx.imageTried[entry.id]) return nullptr;
+    gfx.imageTried[entry.id] = true;
+
+    std::string path = imageCachePath(entry.id);
+    uint64_t size = bedrock::treeSize(path);
+    if (size == 0 || size > kMaxImageBytes) {
+        bedrock::makeDirs(kImagesDir);
+        if (!downloadImageFile(entry.image, path)) return nullptr;
+    }
+    SDL_Surface* surf = IMG_Load(path.c_str());
+    if (!surf) {
+        // Corrupt/unsupported cache file: drop it so a later session retries.
+        bedrock::removeTree(path);
+        return nullptr;
+    }
+    SDL_Texture* tex = SDL_CreateTextureFromSurface(gfx.renderer, surf);
+    std::pair<int, int> dims{surf->w, surf->h};
+    SDL_FreeSurface(surf);
+    if (!tex) return nullptr;
+    gfx.imageCache[entry.id] = tex;
+    gfx.imageSize[entry.id] = dims;
+    gfx.imageLru.push_back(entry.id);
+    while (gfx.imageLru.size() > kMaxImageTextures) {
+        const std::string oldest = gfx.imageLru.front();
+        gfx.imageLru.erase(gfx.imageLru.begin());
+        auto old = gfx.imageCache.find(oldest);
+        if (old != gfx.imageCache.end()) {
+            SDL_DestroyTexture(old->second);
+            gfx.imageCache.erase(old);
+            gfx.imageSize.erase(oldest);
+            gfx.imageTried.erase(oldest); // reload from disk cache if revisited
+        }
+    }
+    return tex;
 }
 
 // --------------------------------------------------------------- self-update
@@ -1265,7 +1388,9 @@ void drawDetails() {
 
     std::string title, meta1, meta2, description;
     bool installedMark = false;
+    const CatalogEntry* catalogEntry = nullptr;
     if (g.view == View::Catalog && g.selection < static_cast<int>(g.catalog.size())) {
+        catalogEntry = &g.catalog[g.selection];
         const auto& e = g.catalog[g.selection];
         title = e.name;
         if (!e.author.empty()) meta1 = "por " + e.author;
@@ -1294,9 +1419,38 @@ void drawDetails() {
         description = "Use as setas para navegar pela lista.";
     }
 
-    for (const auto& line : wrapTextPx(title, 32, innerW, 3)) {
-        drawText(line, innerX, cy, 32, kText);
-        cy += 40;
+    if (catalogEntry) {
+        // Image (or placeholder) at the top of the panel.
+        const int boxH = 148;
+        roundedRect(innerX, cy, innerW, boxH, 12, kPanelAlt);
+        SDL_Texture* tex = (g.progressActive || g.pending != Pending::None)
+                               ? nullptr
+                               : catalogImageTexture(*catalogEntry);
+        if (tex) {
+            auto dims = gfx.imageSize[catalogEntry->id];
+            double scale = std::min(static_cast<double>(innerW - 16) / dims.first,
+                                    static_cast<double>(boxH - 16) / dims.second);
+            int dw = std::max(1, static_cast<int>(dims.first * scale));
+            int dh = std::max(1, static_cast<int>(dims.second * scale));
+            SDL_Rect dst{innerX + (innerW - dw) / 2, cy + (boxH - dh) / 2, dw, dh};
+            SDL_RenderCopy(gfx.renderer, tex, nullptr, &dst);
+        } else {
+            // Placeholder: green block with the initial of the name.
+            const int sq = 84;
+            int sx = innerX + (innerW - sq) / 2, sy = cy + (boxH - sq) / 2;
+            roundedRect(sx, sy, sq, sq, 14, kGreen);
+            fillRect(sx, sy + sq - 24, sq, 24, kGreenDark);
+            std::string initial = cleanUtf8(title).substr(0, 1);
+            if (initial.empty()) initial = "?";
+            int iw = measureText(initial, 44).first;
+            drawText(initial, sx + (sq - iw) / 2, sy + 16, 44, kWhite);
+        }
+        cy += boxH + 14;
+    }
+    int titleSize = catalogEntry ? 28 : 32;
+    for (const auto& line : wrapTextPx(title, titleSize, innerW, catalogEntry ? 2 : 3)) {
+        drawText(line, innerX, cy, titleSize, kText);
+        cy += catalogEntry ? 34 : 40;
     }
     cy += 2;
     if (!meta1.empty()) { drawText(fitText(meta1, 21, innerW), innerX, cy, 21, kMuted); cy += 30; }
@@ -1542,6 +1696,7 @@ int main(int argc, char** argv) {
     }
 
     bedrock::makeDirs(kAppDir);
+    bedrock::makeDirs(kImagesDir);
     bedrock::makeDirs(kDownloadsDir);
     bedrock::makeDirs(kBackupsDir);
     if (!bedrock::pathExists(kCatalogUrlFile)) {

@@ -14,7 +14,7 @@ SOURCES     := source
 ROMFS       := romfs
 APP_TITLE   := chnxLaucher
 APP_AUTHOR  := Hallan
-APP_VERSION := 0.3.1
+APP_VERSION := 0.3.2
 # Se icon.jpg nao estiver no repo, usa o icone padrao do libnx.
 ICON        := $(if $(wildcard icon.jpg),icon.jpg,$(DEVKITPRO)/libnx/default_icon.jpg)
 
@@ -31,7 +31,7 @@ CXXFLAGS    := -g -O2 -Wall -Wextra -ffunction-sections -fdata-sections \
 LDFLAGS     := -specs=$(LIBNX)/switch.specs -g $(ARCH) \
                -Wl,-Map,$(BUILD)/$(TARGET).map -Wl,--gc-sections \
                -L$(PORTLIBS)/lib -L$(LIBNX)/lib
-LIBS        := -lSDL2_ttf -lSDL2 -lfreetype -lharfbuzz -lpng16 -lbz2 \
+LIBS        := -lSDL2_ttf -lSDL2_image -lSDL2 -lfreetype -lharfbuzz -lpng16 -ljpeg -lwebp -lbz2 \
                -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz \
                -lEGL -lglapi -ldrm_nouveau -lnx -lm -lpthread
 

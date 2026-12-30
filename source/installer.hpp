@@ -22,6 +22,7 @@ struct CatalogEntry {
     std::string url;
     std::string fileName;
     std::string sha256; // optional, lowercase hex
+    std::string image;  // optional https URL of the add-on image
 };
 
 using LogFn = std::function<void(const std::string&)>;
