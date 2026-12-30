@@ -169,6 +169,18 @@ def main():
             print("10) Sample ausente no repo, pulando checks do sample")
             check(True, "sample ausente tratado sem falhar")
 
+        print("11) Auto-update: substituicao do .nro com fallbacks")
+        update_test = os.path.join(work, "selfupdate_test")
+        subprocess.run(["g++", "-std=gnu++17", "-O2", "-Wall", "-Wextra",
+                        "-I", os.path.join(ROOT, "source"),
+                        os.path.join(ROOT, "tests/selfupdate_test.cpp"),
+                        os.path.join(ROOT, "source/fsutil.cpp"),
+                        "-o", update_test], check=True)
+        out = run(update_test, os.path.join(work, "selfupdate")).stdout
+        print(out, end="")
+        check("SELFUPDATE: TODOS OS TESTES PASSARAM" in out,
+              "fallbacks de substituicao do .nro")
+
         print("\nTODOS OS TESTES PASSARAM")
         return 0
     finally:

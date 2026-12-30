@@ -28,16 +28,20 @@
 #include "fsutil.hpp"
 #include "installer.hpp"
 #include "json_min.hpp"
+#include "selfupdate.hpp"
 #include "sha256.hpp"
 
 namespace {
 
 constexpr u64 kMinecraftTitleId = 0x0100D71004694000ULL;
-const char* kAppVersion = "0.3.2";
+const char* kAppVersion = "0.3.3";
 const char* kUpdateApiUrl =
     "https://api.github.com/repos/hallanbrito/chnxLaucher/releases/latest";
-const char* kUpdateTmpPath = "sdmc:/switch/chnxLaucher/update.tmp";
+// O temporário da atualização é baixado no MESMO diretório do .nro
+// atual (ver performUpdate): rename entre diretórios falhou no
+// hardware na v0.3.1. O backup fica na pasta do app.
 const char* kUpdateBackupPath = "sdmc:/switch/chnxLaucher/chnxLaucher.bak.nro";
+const char* kUpdateLogPath = "sdmc:/switch/chnxLaucher/update.log";
 const char* kDefaultSelfPath = "sdmc:/switch/chnxLaucher.nro";
 const char* kAppDir = "sdmc:/switch/chnxLaucher";
 const char* kDownloadsDir = "sdmc:/switch/chnxLaucher/downloads";
@@ -815,70 +819,101 @@ void checkForUpdate() {
     }
 }
 
-// Um .nro válido tem o magic "NRO0" no offset 0x10 do header.
-bool looksLikeNro(const std::string& path, uint64_t& sizeOut) {
-    sizeOut = bedrock::treeSize(path);
-    if (sizeOut < 256 * 1024) return false; // mínimo são: app tem ~9 MiB
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return false;
-    char magic[4] = {0};
-    bool ok = std::fseek(f, 0x10, SEEK_SET) == 0 &&
-              std::fread(magic, 1, 4, f) == 4 &&
-              std::memcmp(magic, "NRO0", 4) == 0;
-    std::fclose(f);
-    return ok;
-}
-
 void performUpdate() {
     std::string version = g.updateVersion;
     printProgressScreen("Atualizando chnxLaucher para v" + version);
-    std::string error;
-    bool ok = false;
-    do {
-        logToScreen("Baixando chnxLaucher.nro da release v" + version + "...");
-        if (!downloadToFile(g.updateUrl, kUpdateTmpPath, error)) {
-            setStatus("Atualização falhou: " + error);
-            break;
-        }
-        uint64_t size = 0;
-        if (!looksLikeNro(kUpdateTmpPath, size)) {
-            setStatus("Atualização falhou: arquivo baixado não parece um .nro válido.");
-            break;
-        }
-        logToScreen("Arquivo conferido (" + formatBytes(size) + ").");
+    std::vector<std::string> logLines;
+    logLines.push_back("chnxLaucher auto-update: v" + std::string(kAppVersion) +
+                       " -> v" + version);
+    auto stepLog = [&](const std::string& line) {
+        logLines.push_back(line);
+        logToScreen(line);
+    };
+    auto finishLog = [&]() {
+        std::string text;
+        for (const auto& line : logLines) text += line + "\n";
+        bedrock::writeFile(kUpdateLogPath, text);
+    };
 
-        std::string dest = g.selfPath;
-        if (!bedrock::pathExists(dest) && bedrock::pathExists(kDefaultSelfPath))
-            dest = kDefaultSelfPath;
-        if (!bedrock::pathExists(dest)) {
-            setStatus("Atualização falhou: não achei o .nro atual em " + dest);
-            break;
-        }
-        // Backup antes de qualquer substituição.
-        logToScreen("Guardando backup da versão atual...");
-        if (!bedrock::copyFile(dest, kUpdateBackupPath, error)) {
-            setStatus("Atualização falhou no backup: " + error);
-            break;
-        }
-        // O FS do Switch nem sempre renomeia sobre arquivo existente:
-        // remove o destino (já com backup e download validado) e renomeia.
-        bedrock::removeTree(dest);
-        if (std::rename(kUpdateTmpPath, dest.c_str()) != 0) {
-            std::string restoreError;
-            bedrock::copyFile(kUpdateBackupPath, dest, restoreError);
-            setStatus("Atualização falhou ao substituir o arquivo; "
-                      "versão atual restaurada do backup.");
-            break;
-        }
-        ok = true;
-    } while (false);
-    if (!ok) bedrock::removeTree(kUpdateTmpPath);
+    // Destino primeiro: o temporário precisa nascer no mesmo diretório
+    // dele para o rename final não cruzar diretórios.
+    std::string dest = g.selfPath;
+    if (!bedrock::pathExists(dest) && bedrock::pathExists(kDefaultSelfPath))
+        dest = kDefaultSelfPath;
+    if (!bedrock::pathExists(dest)) {
+        setStatus("Atualização falhou (localizar o .nro atual): não achei " + dest);
+        logLines.push_back("FALHOU localizar destino: " + dest);
+        finishLog();
+        endProgressScreen();
+        return;
+    }
+    std::string destDir = selfupdate::dirOf(dest);
+    std::string tmpPath = destDir + "/.chnxLaucher-update.tmp";
+    std::string sameDirBackup = destDir + "/.chnxLaucher-backup.nro";
+    bedrock::removeTree(tmpPath);
+    bedrock::removeTree(tmpPath + ".part");
+
+    std::string error;
+    stepLog("Baixando chnxLaucher.nro da release v" + version + "...");
+    if (!downloadToFile(g.updateUrl, tmpPath, error)) {
+        setStatus("Atualização falhou (download): " + error);
+        logLines.push_back("FALHOU download: " + error);
+        bedrock::removeTree(tmpPath);
+        finishLog();
+        endProgressScreen();
+        return;
+    }
+    uint64_t size = 0;
+    if (!selfupdate::looksLikeNro(tmpPath, size)) {
+        setStatus("Atualização falhou (validação): arquivo baixado não "
+                  "parece um .nro válido.");
+        logLines.push_back("FALHOU validacao do temporario: " + tmpPath);
+        bedrock::removeTree(tmpPath);
+        finishLog();
+        endProgressScreen();
+        return;
+    }
+    stepLog("Download conferido (" + formatBytes(size) + ").");
+
+    // Backup antes de qualquer substituição, conferido byte a byte
+    // pelo tamanho: sem backup válido, não mexe no destino.
+    uint64_t destSize = bedrock::treeSize(dest);
+    stepLog("Guardando backup da versão atual...");
+    uint64_t backupSize = 0;
+    if (!bedrock::copyFile(dest, kUpdateBackupPath, error) ||
+        !selfupdate::looksLikeNro(kUpdateBackupPath, backupSize, destSize)) {
+        setStatus("Atualização falhou (backup): " +
+                  (error.empty() ? std::string("backup não confere com o atual")
+                                 : error));
+        logLines.push_back("FALHOU backup: " + error);
+        bedrock::removeTree(tmpPath);
+        finishLog();
+        endProgressScreen();
+        return;
+    }
+    stepLog("Backup conferido em " + std::string(kUpdateBackupPath) + ".");
+
+    stepLog("Substituindo " + dest + "...");
+    selfupdate::Result result =
+        selfupdate::replaceNro(tmpPath, dest, kUpdateBackupPath, sameDirBackup);
+    for (const auto& line : result.log) stepLog(line);
+    bedrock::removeTree(tmpPath);
+    finishLog();
     endProgressScreen();
-    if (ok) {
+
+    if (result.ok) {
         g.updateAvailable = false;
         g.updateDoneVersion = version;
-        setStatus("Atualizado para v" + version +
-                  ". Feche o app (+) e abra de novo.");
+        setStatus("Atualizado para v" + version + " (via " + result.method +
+                  "). Feche o app (+) e abra de novo.");
+    } else if (result.restored) {
+        setStatus("Atualização falhou (" + result.error +
+                  "); versão atual restaurada do backup. Log: " +
+                  kUpdateLogPath);
+    } else {
+        setStatus("Atualização falhou (" + result.error +
+                  ") e a restauração automática não conferiu. Backup em " +
+                  kUpdateBackupPath + "; log em " + kUpdateLogPath);
     }
 }
 
