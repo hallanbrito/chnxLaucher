@@ -175,6 +175,160 @@
             "sha256": "7629007b73897dd870fa3aef4b2e5680699228bdf202c0d547639580f20f8c2f",
             "url": "https://github.com/msrofficial/f1-button-mcpe/releases/download/v2.0/F1.Button.V2.by.MSR.Sakibur.mcpack",
             "version": "2.0"
+        },
+        {
+            "author": "kirbycope",
+            "description": "Mundo One Block: comece num bloco flutuante que regenera e evolui por fases. Instala como mundo novo.",
+            "file_name": "one-block-bedrock.mctemplate",
+            "id": "one-block",
+            "minecraft_version": "1.26.0+",
+            "name": "One Block (mundo)",
+            "sha256": "cd4898b9316342ab8771cf38d8a2422df28e9f77879fefa4246c3619a5fb35fe",
+            "url": "https://github.com/kirbycope/one-block-bedrock/releases/download/v1.22.1/one-block-bedrock.mctemplate",
+            "version": "1.22.1"
+        },
+        {
+            "author": "CrazyBreeze",
+            "description": "Mundo SkyBlock classico com ilhas e biomas (25 MB, mapa antigo). Instala como mundo novo.",
+            "file_name": "VoidWorld_CrazyBreeze.mcworld",
+            "id": "skyblock-voidworld",
+            "minecraft_version": "1.19.0+",
+            "name": "SkyBlock (mundo)",
+            "sha256": "bf9fcfea44ae8aa917b6935a4cecbdafd70b08f749ae5529d7bc566c672e8d51",
+            "url": "https://raw.githubusercontent.com/Breeze1074/VoidWorld_v0/main/VoidWorld_CrazyBreeze.mcworld",
+            "version": "2.07"
+        },
+        {
+            "author": "kirbycope",
+            "description": "Pokemon no Bedrock: capturar, batalhar e trocar. ATENCAO: 123 MB, download e instalacao demorados. Ative BP e RP.",
+            "file_name": "cobblemon-bedrock.mcaddon",
+            "id": "cobblemon-bedrock",
+            "minecraft_version": "1.21.0+",
+            "name": "Cobblemon Bedrock",
+            "sha256": "18e3d7eed0697f37fcfbc5de82206ddcfed4eddb9f0190ea6d77d7c68ca2fd00",
+            "url": "https://github.com/kirbycope/cobblemon-bedrock/releases/download/v2.0.33/cobblemon-bedrock.mcaddon",
+            "version": "2.0.33"
+        },
+        {
+            "author": "him865",
+            "description": "Ao morrer, seus itens ficam numa lapide no local da morte. Ative BP e RP no mundo.",
+            "file_name": "Gravestone_Addon_1.3.3.mcaddon",
+            "id": "gravestone",
+            "minecraft_version": "1.26.0+",
+            "name": "Gravestone",
+            "sha256": "e1dcdfd5190e252e904eb08e5dcec9f31c845634f97959c56fbe76652d6aea4d",
+            "url": "https://github.com/him865/Gravestone-Addon/releases/download/v1.3.3/Gravestone_Addon_1.3.3.mcaddon",
+            "version": "1.3.3"
+        },
+        {
+            "author": "Flower7C3",
+            "description": "Pontos de teleporte pelo mundo, estilo waystone. Ative BP e RP no mundo.",
+            "file_name": "Warp.Points.v3.7.8.mcaddon",
+            "id": "warp-points",
+            "minecraft_version": "1.26.20+",
+            "name": "Warp Points",
+            "sha256": "e127f0dcdc0d64c414ed3eb117f04add5ccd7d812ccf7bebf64cbc16b2ba0f51",
+            "url": "https://github.com/Flower7C3/warp-points-minecraft-bedrock-addon/releases/download/v3.7.8/Warp.Points.v3.7.8.mcaddon",
+            "version": "3.7.8"
+        },
+        {
+            "author": "ForestOfLight",
+            "description": "Jogador simulado para farms tecnicas, do autor do Canopy. So behavior pack.",
+            "file_name": "Understudy-v1.2.3.mcpack",
+            "id": "understudy",
+            "minecraft_version": "1.26.30+",
+            "name": "Understudy (jogador simulado)",
+            "sha256": "967bd8dec11a8c58c088de29b62ee4634ea0ec94d7fd53b4c7238e4132d8ad73",
+            "url": "https://github.com/ForestOfLight/Understudy/releases/download/v1.2.3/Understudy-v1.2.3.mcpack",
+            "version": "1.2.3"
+        },
+        {
+            "author": "ClassicFaithful",
+            "description": "Texturas vanilla em dobro de resolucao, o Faithful classico. Pacote de recursos, ative em Recursos Globais.",
+            "file_name": "Classic-Faithful-32x-Bedrock-v1.18.1.mcpack",
+            "id": "classic-faithful-32x",
+            "minecraft_version": "1.21.0+",
+            "name": "Classic Faithful 32x",
+            "sha256": "7dc2e737ddfd9bf094de8206cbb8f065dd6686ed92df8346301b0d3728394d97",
+            "url": "https://github.com/ClassicFaithful/Classic-32x-Jappa-Bedrock/releases/download/1.18/Classic-Faithful-32x-Bedrock-v1.18.1.mcpack",
+            "version": "1.18.1"
+        },
+        {
+            "author": "xBoyMinemc",
+            "description": "Organiza mochila e bau com um toque. So behavior pack.",
+            "file_name": "R-Inventory-Tweaks-1-21-8x.mcpack",
+            "id": "inventory-tweaks",
+            "minecraft_version": "1.21.80+",
+            "name": "Inventory Tweaks",
+            "sha256": "96a6b7dbe01157cca8820087b28dda7a32c0755ac7f7c9484f6bd3de0a7999be",
+            "url": "https://github.com/xBoyMinemc/Inventory-Tweaks/releases/download/1.21.80/R-Inventory-Tweaks-1-21-8x.mcpack",
+            "version": "1.21.80"
+        },
+        {
+            "author": "shaiku",
+            "description": "Moveis e decoracao em grande quantidade (43 MB). Ative BP e RP no mundo.",
+            "file_name": "furnicraft_v26.4.1.mcaddon",
+            "id": "furnicraft",
+            "minecraft_version": "1.21.0+",
+            "name": "Furnicraft",
+            "sha256": "1bce6fb817c2e3e9ca641d2ded3132fde1e15a27400f683c64bc2d642b7ac748",
+            "url": "https://github.com/shaiku/furnicraft/releases/download/v26.4.1/furnicraft_v26.4.1.mcaddon",
+            "version": "26.4.1"
+        },
+        {
+            "author": "Sanketkatkade",
+            "description": "73 moveis medievais craftaveis para sua base. Ative BP e RP no mundo.",
+            "file_name": "Craftable_Medieval_Furniture_1.0.0.mcaddon",
+            "id": "craftable-medieval-furniture",
+            "minecraft_version": "1.26.70+",
+            "name": "Craftable Medieval Furniture",
+            "sha256": "d8974a0b582631984b4bb22cf5b86b8e3d8a4a643ff052b5a696df9c0c1402fa",
+            "url": "https://github.com/Sanketkatkade/craftable-medieval-furniture/releases/download/v1.0.0/Craftable_Medieval_Furniture_1.0.0.mcaddon",
+            "version": "1.0.0"
+        },
+        {
+            "author": "EnderDevelopment",
+            "description": "Dragoes domaveis e montaveis no seu mundo. Ative BP e RP.",
+            "file_name": "Book_of_Dragons_BP.mcaddon",
+            "id": "book-of-dragons",
+            "minecraft_version": "1.26.40+",
+            "name": "Book of Dragons",
+            "sha256": "c303c6bafc6cab38268841ba1cf9817aec7a264ac1b697b835ddfedbfeab6283",
+            "url": "https://github.com/EnderDevelopment/dragon-dynasty/releases/download/v20261214-2058/Book_of_Dragons_BP.mcaddon",
+            "version": "1.0.0"
+        },
+        {
+            "author": "kirbycope",
+            "description": "Complemento do Cobblemon: ginasios e estruturas. Precisa do Cobblemon Bedrock ativo. Ative BP e RP.",
+            "file_name": "cobblemon-radical-gyms-and-structures.mcaddon",
+            "id": "cobblemon-radical-gyms",
+            "minecraft_version": "1.21.90+",
+            "name": "Cobblemon: Radical Gyms",
+            "sha256": "9413b04d0c12f781153e000a1ec3a7d03f5683574914ddce12a9533e04c563f4",
+            "url": "https://github.com/kirbycope/cobblemon-bedrock/releases/download/v2.0.33/cobblemon-radical-gyms-and-structures.mcaddon",
+            "version": "2.0.33"
+        },
+        {
+            "author": "kirbycope",
+            "description": "Complemento do Cobblemon: tocas de raid. Precisa do Cobblemon Bedrock ativo. Ative BP e RP.",
+            "file_name": "cobblemon-raid-dens.mcaddon",
+            "id": "cobblemon-raid-dens",
+            "minecraft_version": "1.21.90+",
+            "name": "Cobblemon: Raid Dens",
+            "sha256": "55c8bedd23a304177404a7b13a63a32bd93f90194a30bb80cf076c3e269d4d4a",
+            "url": "https://github.com/kirbycope/cobblemon-bedrock/releases/download/v2.0.33/cobblemon-raid-dens.mcaddon",
+            "version": "2.0.33"
+        },
+        {
+            "author": "kirbycope",
+            "description": "Complemento do Cobblemon: mega evolucoes (21 MB). Precisa do Cobblemon Bedrock ativo. Ative BP e RP.",
+            "file_name": "cobblemon-mega-showdown.mcaddon",
+            "id": "cobblemon-mega-showdown",
+            "minecraft_version": "1.21.90+",
+            "name": "Cobblemon: Mega Showdown",
+            "sha256": "8d9d51f88e5be58df875c1beb913b510b101e086ef9c364d672ce018d107942c",
+            "url": "https://github.com/kirbycope/cobblemon-bedrock/releases/download/v2.0.33/cobblemon-mega-showdown.mcaddon",
+            "version": "2.0.33"
         }
     ]
 }

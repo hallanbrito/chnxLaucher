@@ -11,7 +11,7 @@ namespace {
 
 constexpr uint64_t kMaxTotalUncompressed = 512ull * 1024 * 1024;
 constexpr uint64_t kMaxSingleFile = 256ull * 1024 * 1024;
-constexpr size_t kMaxEntries = 20000;
+constexpr size_t kMaxEntries = 60000;
 
 uint16_t u16(const unsigned char* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
 uint32_t u32(const unsigned char* p) {

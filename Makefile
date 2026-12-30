@@ -14,8 +14,9 @@ SOURCES     := source
 ROMFS       := romfs
 APP_TITLE   := chnxLaucher
 APP_AUTHOR  := Hallan
-APP_VERSION := 0.1.0
-ICON        := icon.jpg
+APP_VERSION := 0.1.1
+# Se icon.jpg nao estiver no repo, usa o icone padrao do libnx.
+ICON        := $(if $(wildcard icon.jpg),icon.jpg,$(DEVKITPRO)/libnx/default_icon.jpg)
 
 DEVKITA64   := $(DEVKITPRO)/devkitA64
 PORTLIBS    := $(DEVKITPRO)/portlibs/switch

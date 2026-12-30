@@ -67,6 +67,9 @@ struct Collector {
 
     bool walk(const std::string& dir, int depth, std::string& error) {
         if (depth > 6) { error = "pacote aninhado demais"; return false; }
+        // Worlds/templates have level.dat at the root; templates also carry a
+        // world_template manifest.json, so check for the world first.
+        if (!pathExists(joinPath(dir, "level.dat"))) {
         std::string manifest = joinPath(dir, "manifest.json");
         if (pathExists(manifest)) {
             PackInfo pack;
@@ -76,6 +79,7 @@ struct Collector {
                 pack.name = baseName(dir);
             packs.push_back(pack);
             return true; // do not descend into a pack
+        }
         }
         if (pathExists(joinPath(dir, "level.dat"))) {
             WorldInfo world;

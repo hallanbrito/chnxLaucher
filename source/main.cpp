@@ -261,7 +261,7 @@ bool downloadToFile(const std::string& url, const std::string& destPath, std::st
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "chnxLaucher/0.1.0 (Nintendo Switch homebrew)");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "chnxLaucher/0.1.1 (Nintendo Switch homebrew)");
     curl_easy_setopt(curl, CURLOPT_CAINFO, "romfs:/cacert.pem");
     CURLcode res = curl_easy_perform(curl);
     long httpCode = 0;
@@ -298,7 +298,7 @@ bool downloadToString(const std::string& url, std::string& out, std::string& err
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "chnxLaucher/0.1.0 (Nintendo Switch homebrew)");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "chnxLaucher/0.1.1 (Nintendo Switch homebrew)");
     curl_easy_setopt(curl, CURLOPT_CAINFO, "romfs:/cacert.pem");
     CURLcode res = curl_easy_perform(curl);
     curl_easy_cleanup(curl);
@@ -496,7 +496,7 @@ int currentListSize() {
 
 void draw() {
     consoleClear();
-    std::printf("chnxLaucher 0.1.0 - add-ons do Minecraft Bedrock\n");
+    std::printf("chnxLaucher 0.1.1 - add-ons do Minecraft Bedrock\n");
     std::string userLine = "Usuario: ";
     if (g.userIndex >= 0 && g.userIndex < static_cast<int>(g.users.size()))
         userLine += g.users[g.userIndex].nickname;
