@@ -26,12 +26,18 @@
 
 #include "fsutil.hpp"
 #include "installer.hpp"
+#include "json_min.hpp"
 #include "sha256.hpp"
 
 namespace {
 
 constexpr u64 kMinecraftTitleId = 0x0100D71004694000ULL;
-const char* kAppVersion = "0.3.0";
+const char* kAppVersion = "0.3.1";
+const char* kUpdateApiUrl =
+    "https://api.github.com/repos/hallanbrito/chnxLaucher/releases/latest";
+const char* kUpdateTmpPath = "sdmc:/switch/chnxLaucher/update.tmp";
+const char* kUpdateBackupPath = "sdmc:/switch/chnxLaucher/chnxLaucher.bak.nro";
+const char* kDefaultSelfPath = "sdmc:/switch/chnxLaucher.nro";
 const char* kAppDir = "sdmc:/switch/chnxLaucher";
 const char* kDownloadsDir = "sdmc:/switch/chnxLaucher/downloads";
 const char* kStagingDir = "sdmc:/switch/chnxLaucher/staging";
@@ -53,7 +59,7 @@ struct UserInfo {
 };
 
 enum class View { Catalog, Local, Installed };
-enum class Pending { None, InstallCatalog, InstallLocal, RemoveInstalled };
+enum class Pending { None, InstallCatalog, InstallLocal, RemoveInstalled, UpdateApp };
 
 struct App {
     PadState pad{};
@@ -80,6 +86,14 @@ struct App {
     int downloadPercent = -1;      // -1: unknown total / not downloading
     uint64_t downloadNow = 0;
     uint64_t downloadTotal = 0;
+
+    // Self-update (GitHub Releases).
+    std::string selfPath = kDefaultSelfPath;
+    bool updateCheckDone = false;
+    bool updateAvailable = false;
+    std::string updateVersion;     // e.g. "0.3.2" (no leading v)
+    std::string updateUrl;         // browser_download_url of chnxLaucher.nro
+    std::string updateDoneVersion; // non-empty: show "reopen the app" modal
 };
 
 App g;
@@ -580,31 +594,169 @@ bool downloadToFile(const std::string& url, const std::string& destPath, std::st
     return true;
 }
 
-bool downloadToString(const std::string& url, std::string& out, std::string& error) {
+bool downloadToString(const std::string& url, std::string& out, std::string& error,
+                      const std::vector<std::string>& headers = {},
+                      long timeoutSec = 30) {
     CURL* curl = curl_easy_init();
     if (!curl) { error = "falha ao iniciar o download"; return false; }
     DownloadCtx ctx;
     ctx.memory = &out;
     out.clear();
+    curl_slist* headerList = nullptr;
+    for (const auto& h : headers)
+        headerList = curl_slist_append(headerList, h.c_str());
+    if (headerList) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headerList);
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToFile);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, std::min(timeoutSec, 15L));
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeoutSec);
     curl_easy_setopt(curl, CURLOPT_USERAGENT,
                      (std::string("chnxLaucher/") + kAppVersion +
                       " (Nintendo Switch homebrew)").c_str());
     curl_easy_setopt(curl, CURLOPT_CAINFO, "romfs:/cacert.pem");
     CURLcode res = curl_easy_perform(curl);
     curl_easy_cleanup(curl);
+    if (headerList) curl_slist_free_all(headerList);
     if (res != CURLE_OK) {
         error = std::string("download falhou: ") + curl_easy_strerror(res);
         return false;
     }
     return true;
+}
+
+// --------------------------------------------------------------- self-update
+// Fonte: GitHub Releases de hallanbrito/chnxLaucher. A checagem roda uma
+// vez ao abrir, com timeout curto e falha silenciosa (sem rede = sem
+// aviso). Só oferece se a versão da release for maior que a atual e
+// houver um asset chamado exatamente chnxLaucher.nro.
+
+bool parseSemver(const std::string& text, int parts[3]) {
+    std::string s = text;
+    if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s.erase(s.begin());
+    parts[0] = parts[1] = parts[2] = 0;
+    size_t pos = 0;
+    for (int i = 0; i < 3; i++) {
+        if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') return i > 0;
+        int value = 0;
+        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9')
+            value = value * 10 + (s[pos++] - '0');
+        parts[i] = value;
+        if (pos < s.size() && s[pos] == '.') pos++;
+        else break; // ignores "-beta" etc. after the numbers
+    }
+    return true;
+}
+
+bool versionIsNewer(const std::string& remote, const std::string& current) {
+    int r[3], c[3];
+    if (!parseSemver(remote, r) || !parseSemver(current, c)) return false;
+    for (int i = 0; i < 3; i++) {
+        if (r[i] != c[i]) return r[i] > c[i];
+    }
+    return false;
+}
+
+std::string stripLeadingV(const std::string& s) {
+    if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) return s.substr(1);
+    return s;
+}
+
+void checkForUpdate() {
+    g.updateCheckDone = true;
+    std::string text, error;
+    std::vector<std::string> headers = {
+        "Accept: application/vnd.github+json",
+        "X-GitHub-Api-Version: 2022-11-28",
+    };
+    // Timeout curto: não pode travar a abertura do app.
+    if (!downloadToString(kUpdateApiUrl, text, error, headers, 5)) return;
+    jsonmin::Value root;
+    if (!jsonmin::parse(text, root, error) || !root.isObject()) return;
+    std::string tag = root.getString("tag_name");
+    if (tag.empty() || !versionIsNewer(tag, kAppVersion)) return;
+    const jsonmin::Value* assets = root.find("assets");
+    if (!assets || !assets->isArray()) return;
+    for (const auto& asset : assets->array) {
+        if (asset.getString("name") == "chnxLaucher.nro") {
+            std::string url = asset.getString("browser_download_url");
+            if (url.rfind("https://", 0) != 0) return;
+            g.updateVersion = stripLeadingV(tag);
+            g.updateUrl = url;
+            g.updateAvailable = true;
+            return;
+        }
+    }
+}
+
+// Um .nro válido tem o magic "NRO0" no offset 0x10 do header.
+bool looksLikeNro(const std::string& path, uint64_t& sizeOut) {
+    sizeOut = bedrock::treeSize(path);
+    if (sizeOut < 256 * 1024) return false; // mínimo são: app tem ~9 MiB
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char magic[4] = {0};
+    bool ok = std::fseek(f, 0x10, SEEK_SET) == 0 &&
+              std::fread(magic, 1, 4, f) == 4 &&
+              std::memcmp(magic, "NRO0", 4) == 0;
+    std::fclose(f);
+    return ok;
+}
+
+void performUpdate() {
+    std::string version = g.updateVersion;
+    printProgressScreen("Atualizando chnxLaucher para v" + version);
+    std::string error;
+    bool ok = false;
+    do {
+        logToScreen("Baixando chnxLaucher.nro da release v" + version + "...");
+        if (!downloadToFile(g.updateUrl, kUpdateTmpPath, error)) {
+            setStatus("Atualização falhou: " + error);
+            break;
+        }
+        uint64_t size = 0;
+        if (!looksLikeNro(kUpdateTmpPath, size)) {
+            setStatus("Atualização falhou: arquivo baixado não parece um .nro válido.");
+            break;
+        }
+        logToScreen("Arquivo conferido (" + formatBytes(size) + ").");
+
+        std::string dest = g.selfPath;
+        if (!bedrock::pathExists(dest) && bedrock::pathExists(kDefaultSelfPath))
+            dest = kDefaultSelfPath;
+        if (!bedrock::pathExists(dest)) {
+            setStatus("Atualização falhou: não achei o .nro atual em " + dest);
+            break;
+        }
+        // Backup antes de qualquer substituição.
+        logToScreen("Guardando backup da versão atual...");
+        if (!bedrock::copyFile(dest, kUpdateBackupPath, error)) {
+            setStatus("Atualização falhou no backup: " + error);
+            break;
+        }
+        // O FS do Switch nem sempre renomeia sobre arquivo existente:
+        // remove o destino (já com backup e download validado) e renomeia.
+        bedrock::removeTree(dest);
+        if (std::rename(kUpdateTmpPath, dest.c_str()) != 0) {
+            std::string restoreError;
+            bedrock::copyFile(kUpdateBackupPath, dest, restoreError);
+            setStatus("Atualização falhou ao substituir o arquivo; "
+                      "versão atual restaurada do backup.");
+            break;
+        }
+        ok = true;
+    } while (false);
+    if (!ok) bedrock::removeTree(kUpdateTmpPath);
+    endProgressScreen();
+    if (ok) {
+        g.updateAvailable = false;
+        g.updateDoneVersion = version;
+        setStatus("Atualizado para v" + version +
+                  ". Feche o app (+) e abra de novo.");
+    }
 }
 
 // ------------------------------------------------------------------- catalog
@@ -995,6 +1147,15 @@ void drawHeader() {
     roundedRect(kScreenW - 36 - pillW, 34, pillW, 42, 21, kPanelAlt);
     fillCircle(kScreenW - 36 - pillW + 20, 55, 6, kGreen);
     drawText(userLine, kScreenW - 36 - pillW + 36, 43, 21, kText);
+
+    // Update banner, right aligned under the user pill.
+    if (g.updateAvailable) {
+        std::string banner = "Atualização v" + g.updateVersion +
+                             " disponível — aperte ZR";
+        int bw = measureText(banner, 20).first;
+        roundedRect(kScreenW - 36 - bw - 32, 80, bw + 32, 30, 15, kYellow);
+        drawText(banner, kScreenW - 36 - bw - 16, 84, 20, Color{40, 34, 10, 255});
+    }
 }
 
 void drawTabs() {
@@ -1167,8 +1328,16 @@ void drawStatusAndFooter() {
 
     std::string action = g.view == View::Installed ? "remover" : "instalar";
     std::string refresh = g.view == View::Catalog ? "atualizar" : "recarregar";
-    std::string footer = "Cima/Baixo navegar   Esq/Dir abas   L/R página   A " + action +
-                         "   X " + refresh + "   Y usuário   - URL direta   + sair";
+    std::string footer;
+    if (g.updateAvailable) {
+        // Shorter variant so the ZR hint fits the screen width.
+        footer = "Navegar   Esq/Dir abas   A " + action + "   X " + refresh +
+                 "   Y usuário   - URL   ZR atualizar p/ v" + g.updateVersion +
+                 "   + sair";
+    } else {
+        footer = "Cima/Baixo navegar   Esq/Dir abas   L/R página   A " + action +
+                 "   X " + refresh + "   Y usuário   - URL direta   + sair";
+    }
     int fw = measureText(footer, 20).first;
     drawText(footer, (kScreenW - fw) / 2, 664, 20, kMuted);
 }
@@ -1183,6 +1352,8 @@ std::string pendingDescription() {
     if (g.pending == Pending::RemoveInstalled &&
         g.selection < static_cast<int>(g.installed.size()))
         return "Remover \"" + g.installed[g.selection].name + "\"?";
+    if (g.pending == Pending::UpdateApp)
+        return "Atualizar o chnxLaucher para v" + g.updateVersion + "?";
     return "Confirmar?";
 }
 
@@ -1198,8 +1369,11 @@ void drawConfirmOverlay() {
         cy += 40;
     }
     cy += 6;
-    std::string warn = "Um backup dos packs atuais será feito antes de mexer no save.";
-    for (const auto& line : wrapTextPx(warn, 21, w - 72, 2)) {
+    std::string warn = g.pending == Pending::UpdateApp
+        ? "Baixa a nova versão do GitHub e guarda a atual como backup "
+          "(chnxLaucher.bak.nro). Depois é só fechar e abrir o app de novo."
+        : "Um backup dos packs atuais será feito antes de mexer no save.";
+    for (const auto& line : wrapTextPx(warn, 21, w - 72, 3)) {
         int lw = measureText(line, 21).first;
         drawText(line, x + (w - lw) / 2, cy, 21, kYellow);
         cy += 30;
@@ -1207,11 +1381,11 @@ void drawConfirmOverlay() {
     // Buttons
     const int btnW = 240, btnH = 54, btnY = y + h - 34 - btnH;
     roundedRect(x + w / 2 - btnW - 14, btnY, btnW, btnH, 14, kGreen);
-    std::string yes = "A  Confirmar";
+    std::string yes = g.pending == Pending::UpdateApp ? "A  Atualizar" : "A  Confirmar";
     drawText(yes, x + w / 2 - btnW - 14 + (btnW - measureText(yes, 24).first) / 2,
              btnY + 13, 24, kWhite);
     roundedRect(x + w / 2 + 14, btnY, btnW, btnH, 14, kPanelAlt);
-    std::string no = "B  Cancelar";
+    std::string no = g.pending == Pending::UpdateApp ? "B  Depois" : "B  Cancelar";
     drawText(no, x + w / 2 + 14 + (btnW - measureText(no, 24).first) / 2,
              btnY + 13, 24, kText);
 }
@@ -1248,6 +1422,29 @@ void drawProgressOverlay() {
     }
 }
 
+void drawUpdateDoneOverlay() {
+    fillRect(0, 0, kScreenW, kScreenH, Color{0, 0, 0, 170});
+    const int w = 680, h = 280, x = (kScreenW - w) / 2, y = (kScreenH - h) / 2;
+    roundedRect(x, y, w, h, 18, kBorder);
+    roundedRect(x + 2, y + 2, w - 4, h - 4, 16, kPanel);
+    std::string title = "Atualizado para v" + g.updateDoneVersion + "!";
+    int tw = measureText(title, 32).first;
+    drawText(title, x + (w - tw) / 2, y + 40, 32, kGreenSoft);
+    std::string msg = "Feche o app com + e abra de novo para usar a nova versão. "
+                      "A versão anterior ficou guardada em "
+                      "switch/chnxLaucher/chnxLaucher.bak.nro";
+    int cy = y + 102;
+    for (const auto& line : wrapTextPx(msg, 21, w - 72, 3)) {
+        int lw = measureText(line, 21).first;
+        drawText(line, x + (w - lw) / 2, cy, 21, kText);
+        cy += 30;
+    }
+    const int btnW = 280, btnH = 54, btnY = y + h - 34 - btnH;
+    roundedRect(x + (w - btnW) / 2, btnY, btnW, btnH, 14, kGreen);
+    std::string ok = "A  Entendi";
+    drawText(ok, x + (w - measureText(ok, 24).first) / 2, btnY + 13, 24, kWhite);
+}
+
 void drawFrame() {
     if (!gfx.renderer) return;
     SDL_SetRenderDrawColor(gfx.renderer, kBg.r, kBg.g, kBg.b, 255);
@@ -1258,6 +1455,7 @@ void drawFrame() {
     drawDetails();
     drawStatusAndFooter();
     if (g.progressActive) drawProgressOverlay();
+    else if (!g.updateDoneVersion.empty()) drawUpdateDoneOverlay();
     else if (g.pending != Pending::None) drawConfirmOverlay();
     SDL_RenderPresent(gfx.renderer);
 }
@@ -1300,13 +1498,22 @@ void confirmAction() {
         installFromPackageFile(std::string(kDownloadsDir) + "/" + g.localFiles[g.selection], "");
     } else if (action == Pending::RemoveInstalled) {
         removeSelectedInstalled();
+    } else if (action == Pending::UpdateApp && g.updateAvailable) {
+        performUpdate();
     }
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    (void)argc; (void)argv;
+    // Caminho do próprio .nro (hbmenu passa em argv[0]); usado pelo
+    // auto-update para substituir o arquivo certo.
+    if (argc > 0 && argv[0]) {
+        std::string self = argv[0];
+        if (self.find(":/") != std::string::npos &&
+            bedrock::endsWithLower(self, ".nro"))
+            g.selfPath = self;
+    }
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&g.pad);
 
@@ -1398,7 +1605,13 @@ int main(int argc, char** argv) {
         if (down & HidNpadButton_Right) switchView(1);
         if (down & HidNpadButton_Left) switchView(-1);
         if (down & HidNpadButton_Y) cycleUser();
-        if (down & HidNpadButton_B) g.pending = Pending::None;
+        if (down & HidNpadButton_B) {
+            g.pending = Pending::None;
+            g.updateDoneVersion.clear();
+        }
+        if ((down & HidNpadButton_ZR) && g.updateAvailable &&
+            g.updateDoneVersion.empty())
+            g.pending = Pending::UpdateApp;
         if (down & HidNpadButton_X) {
             g.pending = Pending::None;
             if (g.view == View::Catalog) refreshCatalogOnline();
@@ -1411,7 +1624,9 @@ int main(int argc, char** argv) {
             if (!url.empty()) installByUrl(url);
         }
         if (down & HidNpadButton_A) {
-            if (g.pending != Pending::None) {
+            if (!g.updateDoneVersion.empty()) {
+                g.updateDoneVersion.clear();
+            } else if (g.pending != Pending::None) {
                 confirmAction();
             } else if (total > 0 && g.selection < total) {
                 if (g.view == View::Catalog) g.pending = Pending::InstallCatalog;
@@ -1420,6 +1635,9 @@ int main(int argc, char** argv) {
             }
         }
         drawFrame();
+        // Checagem de atualização uma vez, depois do primeiro frame já
+        // desenhado; timeout de 5s e falha silenciosa.
+        if (!g.updateCheckDone) checkForUpdate();
     }
 
     if (g.saveMounted) {

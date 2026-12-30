@@ -50,7 +50,18 @@ risco de ban.
 | X | atualizar catálogo online / recarregar lista |
 | Y | trocar de usuário do console |
 | − | baixar por URL direta |
+| ZR | atualizar o chnxLaucher (quando houver versão nova) |
 | + | sair |
+
+## Atualização do app
+
+Ao abrir, o chnxLaucher consulta as
+[releases do GitHub](https://github.com/hallanbrito/chnxLaucher/releases).
+Se houver uma versão mais nova, aparece um aviso na tela: aperte **ZR**,
+confirme com **A** e ele baixa o novo `chnxLaucher.nro`, guarda a versão
+atual como `switch/chnxLaucher/chnxLaucher.bak.nro` e substitui o app.
+Depois é só fechar e abrir de novo. Sem rede, nada acontece — o app abre
+normalmente.
 
 ## Catálogo
 
